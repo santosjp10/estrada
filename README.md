@@ -26,6 +26,12 @@ destaque e muda de cor conforme o limite da via.
    chegada estimada e recálculo automático ao sair da rota (com internet). Fora da rota, os avisos de
    radar continuam pelo entorno. O botão ⌖ usa a posição atual como origem; ◎ volta a seguir o carro
    depois de arrastar o mapa.
+
+   Ao iniciar a viagem, o mapa vira uma câmera de navegação: o carro desliza sobre a rota entre as
+   leituras do GPS, fica na parte de baixo da tela (para mostrar mais do caminho à frente), o mapa gira
+   suavemente no sentido da viagem e o zoom se afasta com a velocidade e se aproxima nas manobras.
+   O botão 2D/3D alterna entre a vista inclinada e a vista plana (a escolha fica salva). Os ajustes
+   estão em `CONFIG.nav`.
 7. **Sem internet:** depois do primeiro acesso, o app abre sem rede. A casca, o Leaflet (em `vendor/`)
    e a base de radares ficam no cache do service worker; o último trajeto fica salvo no aparelho por
    3 dias, e os tiles já vistos ficam guardados (até 1.500). Trace o trajeto antes de sair, com sinal.

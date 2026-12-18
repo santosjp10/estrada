@@ -13,17 +13,22 @@
     html, body { margin: 0; height: 100%; background: #0f172a; color: #f8fafc;
                  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
     /* o mapa é maior que a tela e gira no sentido do carro (modo navegação) */
-    #mapa { position: absolute; left: -50%; top: -50%; width: 200%; height: 200%;
-            transition: transform .5s linear; }
+    /* fora da viagem o mapa ocupa a tela; na viagem vira um quadrado maior que gira e inclina (ver app.js) */
+    #mapa { position: absolute; left: 0; top: 0; width: 100%; height: 100%; transform-origin: 50% 50%; }
+    .carro { background: none; border: 0; }
+    .carro-gira { width: 46px; height: 46px; will-change: transform; }
+    .carro-gira svg { display: block; filter: drop-shadow(0 2px 3px rgba(0,0,0,.35)); }
+    #vista { position: absolute; right: 10px; bottom: 198px; z-index: 1000; display: none; width: 48px; height: 48px;
+             border-radius: 50%; border: 0; background: #1e293b; color: #f8fafc; font-size: 15px; font-weight: 700;
+             box-shadow: 0 4px 12px rgba(0,0,0,.4); cursor: pointer; }
+    /* céu discreto atrás do mapa inclinado */
+    body.navegando { background: linear-gradient(#1e293b, #334155 40%); }
     #instrucao { position: absolute; top: 150px; left: 8px; right: 8px; z-index: 1000; display: none;
                  background: #1e3a8a; color: #fff; border-radius: 14px; padding: 12px 14px;
                  font-size: 19px; font-weight: 700; box-shadow: 0 8px 24px rgba(0,0,0,.4); }
-    #seta { position: absolute; left: 50%; top: 50%; width: 0; height: 0; z-index: 999; display: none;
-            transform: translate(-50%, -50%); border-left: 14px solid transparent; border-right: 14px solid transparent;
-            border-bottom: 34px solid #2563eb; filter: drop-shadow(0 0 3px #fff); }
     #atrib { position: absolute; right: 6px; bottom: 112px; z-index: 998; display: block; font-size: 10px;
              opacity: .75; background: rgba(15,23,42,.6); padding: 2px 6px; border-radius: 4px; }
-    body.navegando #instrucao, body.navegando #seta, body.navegando #centralizar { display: block; }
+    body.navegando #instrucao, body.navegando #centralizar, body.navegando #vista { display: block; }
     body.navegando #painel { display: none; }
     body.navegando #topo { background: rgba(15,23,42,.75); }
 
@@ -112,10 +117,10 @@
 
   <div id="alerta" role="alert" aria-live="assertive"></div>
   <div id="instrucao"></div>
-  <div id="seta"></div>
   <div id="atrib">© colaboradores do OpenStreetMap</div>
   <div id="rede" hidden>Sem internet · avisos de radar seguem ativos</div>
   <button id="centralizar" type="button" aria-label="Voltar a seguir a posição">◎</button>
+  <button id="vista" type="button" aria-label="Alternar vista 2D ou 3D">2D</button>
 
   <div id="painel">
     <button id="alternar" type="button">Trajeto ▾</button>

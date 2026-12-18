@@ -41,6 +41,18 @@
     toleranciaSentidoGraus: 60,
     filtrarSentido: true,
     girarMapa: true,
+    // Câmera de navegação (estilo Waze/Google Maps)
+    nav: {
+      inclinacao: 38,             // graus de inclinação na vista 3D
+      perspectiva: 1100,          // px; menor = efeito 3D mais forte
+      posicaoCarro: 0.26,         // carro abaixo do centro, em fração da altura da tela (mostra mais à frente)
+      zooms: [[0, 17], [50, 16], [95, 15]],   // [a partir de km/h, zoom]: mais longe quanto mais rápido
+      zoomManobra: 17,            // aproxima perto de uma manobra...
+      manobraZoomM: 300,          // ...a menos desta distância
+      suavRumo: 0.12,             // quanto a câmera acompanha o rumo a cada quadro (0–1)
+      maxInterpMs: 1500           // maior tempo de deslize entre duas leituras do GPS
+    },
+    chave3d: 'radares.vista3d.v1',
     // Limite fora das áreas de radar: o OSM não traz o limite da via neste app, então ele não é inventado.
     // O motorista escolhe tocando na caixa de velocidade (fica salvo). null = desconhecido.
     opcoesLimite: [null, 40, 60, 80, 100, 110],
@@ -93,10 +105,21 @@
     foraContador: 0,
     recalculando: false,
     ultimoRecalculo: 0,
-    ultimoDesenho: 0
+    ultimoDesenho: 0,
+    // animação do carro e da câmera
+    carro: null,                  // posição desenhada agora {lat, lon, rumo}
+    anim: null,                   // deslize em curso {de, para, t0, dur}
+    ultimoAlvoT: 0,
+    camRumo: 0,                   // rumo da câmera (graus, sem dar a volta em 360)
+    zoomNav: null,
+    zoomAteT: 0,
+    raf: null,
+    vista3d: true,
+    velKmhAtual: null,
+    proxManobraM: Infinity
   };
 
-  let map, camRotas, camRadares, marcUsuario, camPontos, linhaFeita, linhaRestante;
+  let map, camRotas, camRadares, marcUsuario, marcCarro, camPontos, linhaFeita, linhaRestante;
 
   // ---------- utilidades ----------
   const rad = g => g * Math.PI / 180;
@@ -175,8 +198,139 @@
     camRadares = L.layerGroup().addTo(map);
     camPontos = L.layerGroup().addTo(map);
     marcUsuario = L.circleMarker([0, 0], { radius: 8, color: '#fff', weight: 3, fillColor: '#2563eb', fillOpacity: 1 });
+    marcCarro = L.marker([0, 0], {
+      interactive: false, keyboard: false, zIndexOffset: 1000,
+      icon: L.divIcon({ className: 'carro', iconSize: [46, 46], iconAnchor: [23, 23], html: SVG_CARRO })
+    });
     map.on('dragstart', () => { if (S.viagem) S.seguir = false; });
     return true;
+  }
+
+  // Carro visto de cima, apontando para o norte (a animação gira o elemento .carro-gira)
+  const SVG_CARRO = `<div class="carro-gira"><svg viewBox="0 0 46 46" width="46" height="46" aria-hidden="true">
+    <ellipse cx="23" cy="25" rx="13" ry="18" fill="rgba(0,0,0,.28)"/>
+    <rect x="12" y="5" width="22" height="36" rx="9" fill="#2563eb" stroke="#fff" stroke-width="2.5"/>
+    <path d="M15.5 14 Q23 9.5 30.5 14 L29 19 Q23 17 17 19 Z" fill="#bfdbfe"/>
+    <path d="M17 32 Q23 34 29 32 L30 36 Q23 38.5 16 36 Z" fill="#93c5fd"/>
+    <rect x="17" y="20" width="12" height="10" rx="2" fill="#1d4ed8"/>
+    <circle cx="16" cy="7.5" r="1.6" fill="#fef9c3"/><circle cx="30" cy="7.5" r="1.6" fill="#fef9c3"/>
+  </svg></div>`;
+
+  // ---------- câmera de navegação ----------
+  const difCurta = (para, de) => ((para - de) % 360 + 540) % 360 - 180;
+
+  // Inclinação em uso (0 na vista 2D)
+  const inclinacao = () => (S.vista3d ? CONFIG.nav.inclinacao : 0);
+
+  // Linha da tela (px a partir do centro, + para baixo) -> distância no plano do mapa inclinado
+  function telaParaPlano(yTela) {
+    const th = rad(inclinacao()), p = CONFIG.nav.perspectiva;
+    if (!th) return yTela;
+    return yTela * p / (p * Math.cos(th) + yTela * Math.sin(th));
+  }
+
+  // O mapa gira e inclina em torno do centro: ele precisa ser um quadrado grande o bastante para
+  // cobrir a tela em qualquer rumo, sem faixas vazias nos cantos.
+  function dimensionarMapa() {
+    const W = window.innerWidth, H = window.innerHeight;
+    if (!S.viagem) {
+      Object.assign(el.mapa.style, { left: '0', top: '0', width: '100%', height: '100%', transform: '' });
+      map?.invalidateSize({ pan: false });
+      return;
+    }
+    const th = rad(inclinacao()), p = CONFIG.nav.perspectiva;
+    let raio;
+    if (!th) {
+      raio = Math.hypot(W, H) / 2;
+    } else {
+      const yTopo = telaParaPlano(-H / 2), yBase = telaParaPlano(H / 2);   // yTopo < 0
+      const meiaTopo = (W / 2) * (p - yTopo * Math.sin(th)) / p;          // longe: mais largo no plano
+      const meiaBase = (W / 2) * (p - yBase * Math.sin(th)) / p;
+      raio = Math.max(Math.hypot(yTopo, meiaTopo), Math.hypot(yBase, meiaBase));
+    }
+    const lado = Math.ceil(raio * 2 * 1.06);
+    Object.assign(el.mapa.style, {
+      width: lado + 'px', height: lado + 'px', left: (W - lado) / 2 + 'px', top: (H - lado) / 2 + 'px'
+    });
+    map?.invalidateSize({ pan: false });
+  }
+
+  function zoomDesejado() {
+    const n = CONFIG.nav, v = S.velKmhAtual ?? 0;
+    if (S.proxManobraM <= n.manobraZoomM) return n.zoomManobra;
+    let z = n.zooms[0][1];
+    for (const [aPartir, zz] of n.zooms) if (v >= aPartir) z = zz;
+    // folga para não ficar trocando de zoom perto de um limiar
+    if (S.zoomNav != null && z !== S.zoomNav) {
+      const lim = n.zooms.find(([, zz]) => zz === Math.min(z, S.zoomNav))?.[0] ?? 0;
+      if (Math.abs(v - lim) < 6) return S.zoomNav;
+    }
+    return z;
+  }
+
+  // Nova posição vinda do GPS (ou da simulação): o carro desliza até ela até a próxima leitura
+  function novoAlvo(alvo) {
+    const agora = performance.now();
+    const dur = Math.min(CONFIG.nav.maxInterpMs, Math.max(150, agora - (S.ultimoAlvoT || agora - 1000)));
+    S.ultimoAlvoT = agora;
+    if (!S.carro) { S.carro = { ...alvo }; S.camRumo = alvo.rumo; }
+    // salto grande (GPS voltou, rota recalculada longe): não desliza, vai direto
+    const de = distanciaM(S.carro, alvo) > 400 ? { ...alvo } : { ...S.carro };
+    S.anim = { de, para: alvo, t0: agora, dur };
+    if (!S.raf) S.raf = requestAnimationFrame(quadro);
+  }
+
+  function quadro(agora) {
+    S.raf = null;
+    if (!S.viagem || !map) return;
+    const a = S.anim;
+    if (a) {
+      const t = Math.min(1, (agora - a.t0) / a.dur);
+      S.carro = {
+        lat: a.de.lat + (a.para.lat - a.de.lat) * t,
+        lon: a.de.lon + (a.para.lon - a.de.lon) * t,
+        rumo: (a.de.rumo + difCurta(a.para.rumo, a.de.rumo) * t + 360) % 360
+      };
+    }
+    const c = S.carro;
+    if (c) {
+      marcCarro.setLatLng([c.lat, c.lon]);
+      if (!map.hasLayer(marcCarro)) marcCarro.addTo(map);
+      if (S.seguir) aplicarCamera(c);
+      const gira = marcCarro.getElement()?.firstChild;
+      if (gira) gira.style.transform = `rotate(${c.rumo}deg)`;
+    }
+    S.raf = requestAnimationFrame(quadro);
+  }
+
+  function aplicarCamera(c) {
+    // a câmera vira junto com o carro, mas com suavidade (curvas e ruído do GPS não "chacoalham" a tela)
+    if (CONFIG.girarMapa) S.camRumo += difCurta(c.rumo, S.camRumo) * CONFIG.nav.suavRumo;
+    const z = zoomDesejado();
+    const agora = performance.now();
+    if (S.zoomNav == null) S.zoomNav = z;
+    let animarZoom = false;
+    if (z !== S.zoomNav && agora > S.zoomAteT) { S.zoomNav = z; animarZoom = true; S.zoomAteT = agora + 700; }
+
+    // centro do mapa um pouco à frente do carro, para o carro aparecer na parte de baixo da tela
+    const ladoPlano = telaParaPlano(window.innerHeight * CONFIG.nav.posicaoCarro);
+    const h = rad(CONFIG.girarMapa ? S.camRumo : 0);
+    const pc = map.project([c.lat, c.lon], S.zoomNav);
+    const centro = map.unproject(L.point(pc.x + Math.sin(h) * ladoPlano, pc.y - Math.cos(h) * ladoPlano), S.zoomNav);
+    if (animarZoom) map.setView(centro, S.zoomNav, { animate: true, duration: 0.6 });
+    else if (agora > S.zoomAteT) map.setView(centro, S.zoomNav, { animate: false });
+
+    const p = CONFIG.nav.perspectiva;
+    el.mapa.style.transform =
+      `perspective(${p}px) rotateX(${inclinacao()}deg) rotate(${CONFIG.girarMapa ? -S.camRumo : 0}deg)`;
+  }
+
+  function alternarVista() {
+    S.vista3d = !S.vista3d;
+    gravarLocal(CONFIG.chave3d, S.vista3d);
+    const b = $('vista');
+    if (b) b.textContent = S.vista3d ? '2D' : '3D';
+    dimensionarMapa();
   }
 
   // ---------- endereços e rotas ----------
@@ -784,10 +938,6 @@
     linhaRestante = L.polyline(restante, { color: '#2563eb', weight: 7, opacity: .95 }).addTo(camRotas);
   }
 
-  function girarMapa(rumo) {
-    if (CONFIG.girarMapa) el.mapa.style.transform = `rotate(${-rumo}deg)`;
-  }
-
   // ---------- viagem com trajeto ----------
   function atualizarRota(p, f, velKmh, rumo, precisao) {
     const r = rotaAtiva();
@@ -802,6 +952,7 @@
     }
     S.foraContador = 0;
     S.sRota = f.s;
+    S.proxManobraM = Infinity;
     const s = f.s;
 
     const restanteM = Math.max(0, r.distanciaM - s);
@@ -815,7 +966,9 @@
       if (!S.manobrasFaladas.has('fim')) { S.manobrasFaladas.add('fim'); falar('Você chegou ao destino.'); }
     } else if (passo) {
       const dp = Math.max(0, passo.s - s);
-      el.instrucao.textContent = `Em ${fmtDist(dp)}: ${passo.texto}`;
+      el.instrucao.textContent = passo.texto === 'Você chegou ao destino'
+        ? `Destino em ${fmtDist(dp)}` : `Em ${fmtDist(dp)}: ${passo.texto}`;
+      S.proxManobraM = dp;
       falarManobra(passo, dp, velKmh);
     } else {
       el.instrucao.textContent = 'Siga pela rota';
@@ -911,16 +1064,29 @@
     const f = r ? encontrarNaRota(r, p, S.sRota) : null;
     const limite = limiteParaPosicao(p, f);
     S.limiteAtual = limite;
-    if (map) marcUsuario.setLatLng([p.lat, p.lon]).addTo(map);
+    S.velKmhAtual = velKmh;
     atualizarVelocidade(velKmh, limite);
 
-    if (!S.viagem) return;
+    if (!S.viagem) {
+      if (map) marcUsuario.setLatLng([p.lat, p.lon]).addTo(map);
+      return;
+    }
     if (r) atualizarRota(p, f, velKmh, rumo, precisao);
     else atualizarLivre(p, rumo, velKmh);
 
-    if (S.seguir && map) {
-      map.setView([p.lat, p.lon], Math.max(map.getZoom(), 16), { animate: true, duration: 0.5 });
-      if (rumo != null && (velMs == null || velMs > 1)) girarMapa(rumo);
+    if (map) {
+      // na rota, o carro anda "encaixado" sobre a linha; fora dela, na posição do GPS
+      const naRota = r && f && f.dist <= Math.max(CONFIG.foraRotaM, precisao ?? 0) && rotaAtiva() === r;
+      const parado = velMs != null && velMs < 1;
+      const rumoAnt = S.carro?.rumo ?? 0;
+      let alvo;
+      if (naRota) {
+        const pt = pontoEm(r, f.s);
+        alvo = { lat: pt.lat, lon: pt.lon, rumo: parado ? rumoAnt : pt.rumo };
+      } else {
+        alvo = { lat: p.lat, lon: p.lon, rumo: rumo != null && !parado ? rumo : rumoAnt };
+      }
+      novoAlvo(alvo);
     }
   }
 
@@ -1007,10 +1173,15 @@
     S.foraContador = 0;
     S.seguir = true;
     linhaFeita = null;
+    S.carro = null;
+    S.anim = null;
+    S.zoomNav = null;
+    S.proxManobraM = Infinity;
     el.corpo.hidden = true;
     el.alternar.textContent = 'Trajeto ▸';
     document.body.classList.add('navegando');
-    map?.invalidateSize();
+    map?.removeLayer(marcUsuario);
+    dimensionarMapa();
     mudarBotoes();
   }
 
@@ -1024,10 +1195,13 @@
     if ('speechSynthesis' in window) speechSynthesis.cancel();
     S.viagem = false;
     S.modo = null;
+    if (S.raf) cancelAnimationFrame(S.raf);
+    S.raf = null;
+    S.anim = null;
+    if (map && marcCarro) map.removeLayer(marcCarro);
     document.body.classList.remove('navegando');
-    el.mapa.style.transform = '';
     el.instrucao.textContent = '';
-    map?.invalidateSize();
+    dimensionarMapa();
     if (rotaAtiva()) desenharTrajeto();
     el.alerta.classList.remove('visivel');
     el.vel.textContent = '--';
@@ -1061,7 +1235,12 @@
       el.alternar.textContent = el.corpo.hidden ? 'Trajeto ▸' : 'Trajeto ▾';
     });
     el.caixaVel.addEventListener('click', trocarLimitePadrao);
-    $('centralizar')?.addEventListener('click', () => { S.seguir = true; });
+    $('centralizar')?.addEventListener('click', () => { S.seguir = true; S.zoomNav = null; });
+    const v3 = lerLocal(CONFIG.chave3d);
+    S.vista3d = v3 == null ? true : !!v3;
+    if ($('vista')) $('vista').textContent = S.vista3d ? '2D' : '3D';
+    $('vista')?.addEventListener('click', alternarVista);
+    window.addEventListener('resize', dimensionarMapa);
     el.iniciar.addEventListener('click', () => {
       if (S.viagem && S.modo === 'gps') pararViagem();
       else if (!S.viagem) iniciarGPS();

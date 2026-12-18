@@ -3,7 +3,7 @@
 // - Tiles do mapa já vistos: guardados (até MAX_TILES) para o mapa não sumir quando o sinal cai.
 //   Não há download em massa de tiles: a política de uso do OSM proíbe.
 // - Rotas, endereços e Overpass: sempre pela rede.
-const VERSAO = 'alerta-radares-v4';
+const VERSAO = 'alerta-radares-v5';
 const TILES = 'alerta-radares-tiles-v1';
 const MAX_TILES = 1500;
 const SHELL = [
