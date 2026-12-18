@@ -23,7 +23,8 @@
     foraRotaM: 120,              // acima disso, o app considera que saiu da rota
     limiteAmareloProp: 0.9,       // amarelo a partir de 90% do limite; vermelho acima do limite
     penalidadeRadarS: 30,         // ordenação das alternativas: +30 s por radar no trajeto
-    pedacoRadaresGraus: 0.5,      // blocos de radares no trajeto (só nós, consulta leve; ~55 km)
+    pedacoRadaresGraus: 4,        // caixas de radares no trajeto (só nós; poucas consultas para rotas longas)
+    timeoutOverpassMs: 60000,
     pausaConsultaMs: 600,         // pausa entre consultas à Overpass
     toleranciaSentidoGraus: 60,
     filtrarSentido: true,         // usa a tag direction do OSM, quando existir
@@ -233,18 +234,26 @@
     return blocos.map(x => ({ s: x.s - 0.003, w: x.w - 0.003, n: x.n + 0.003, e: x.e + 0.003 }));
   }
 
-  // Divide a área das rotas em células fixas de tamanho `tam` graus. Células repetidas entre
-  // alternativas são consultadas uma só vez.
-  function gradeDe(coords, tam) {
-    const celulas = new Map();
-    for (const [lat, lon] of coords) {
-      const i = Math.floor(lat / tam), j = Math.floor(lon / tam);
-      const chave = i + '|' + j;
-      if (!celulas.has(chave)) {
-        celulas.set(chave, { s: i * tam - 0.01, n: (i + 1) * tam + 0.01, w: j * tam - 0.01, e: (j + 1) * tam + 0.01 });
+  // Caixa envolvente de todas as rotas, dividida em caixas de no máximo `max` graus por lado
+  function caixasDe(coords, max) {
+    let s = Infinity, n = -Infinity, w = Infinity, e = -Infinity;
+    for (const [la, lo] of coords) {
+      s = Math.min(s, la); n = Math.max(n, la); w = Math.min(w, lo); e = Math.max(e, lo);
+    }
+    const nLat = Math.max(1, Math.ceil((n - s) / max));
+    const nLon = Math.max(1, Math.ceil((e - w) / max));
+    const caixas = [];
+    for (let i = 0; i < nLat; i++) {
+      for (let j = 0; j < nLon; j++) {
+        caixas.push({
+          s: s + (n - s) * i / nLat - 0.01,
+          n: s + (n - s) * (i + 1) / nLat + 0.01,
+          w: w + (e - w) * j / nLon - 0.01,
+          e: w + (e - w) * (j + 1) / nLon + 0.01
+        });
       }
     }
-    return [...celulas.values()];
+    return caixas;
   }
 
   function blocoAoRedor(p, g = 0.07) {
@@ -273,25 +282,27 @@
     }
   }
 
-  // Tenta cada servidor Overpass; repete em erros temporários (502, 503, 504, 429) com espera crescente
+  // Tenta cada servidor Overpass uma vez, com limite de tempo por tentativa
   async function consultarOverpass(consulta) {
     let ultimoErro = null;
     for (const url of CONFIG.overpassServidores) {
-      for (let tentativa = 0; tentativa < 2; tentativa++) {
-        try {
-          const r = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: 'data=' + encodeURIComponent(consulta)
-          });
-          if (r.ok) return await r.json();
-          ultimoErro = new Error('HTTP ' + r.status);
-          if (![429, 502, 503, 504].includes(r.status)) break; // erro definitivo: troca de servidor
-        } catch (err) {
-          ultimoErro = err; // rede ou CORS
-        }
-        await sleep(1500 * (tentativa + 1));
+      const ctrl = new AbortController();
+      const limite = setTimeout(() => ctrl.abort(), CONFIG.timeoutOverpassMs);
+      try {
+        const r = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'data=' + encodeURIComponent(consulta),
+          signal: ctrl.signal
+        });
+        if (r.ok) return await r.json();
+        ultimoErro = new Error('HTTP ' + r.status);
+      } catch (err) {
+        ultimoErro = err.name === 'AbortError' ? new Error('tempo esgotado') : err;
+      } finally {
+        clearTimeout(limite);
       }
+      await sleep(800);
     }
     throw new Error('Overpass indisponível (' + (ultimoErro?.message || 'sem resposta') + ')');
   }
@@ -363,7 +374,7 @@
       mudarBotoes();
 
       // 2) Radares e limites da região (pode falhar sem derrubar o trajeto)
-      const blocos = gradeDe(alts.flatMap(a => a.coords), CONFIG.pedacoRadaresGraus);
+      const blocos = caixasDe(alts.flatMap(a => a.coords), CONFIG.pedacoRadaresGraus);
       const falhas = await carregarBlocos(blocos);
 
       // 3) Calcula radares por rota, ordena e atualiza a tela
