@@ -8,8 +8,8 @@ destaque e muda de cor conforme o limite da via.
 
 1. **Trajeto:** os endereços são convertidos em coordenadas pelo Nominatim (OpenStreetMap). O OSRM
    calcula as rotas alternativas, com distância e tempo.
-2. **Radares:** a Overpass API busca, em células de ~55 km ao longo da rota, os nós
-   `highway=speed_camera` e `enforcement=maxspeed`.
+2. **Radares:** o app usa a base `data/radares-br.json`, com os radares do Brasil extraídos do OSM.
+   Se o arquivo não existir, ele consulta a Overpass API para a caixa do trajeto.
 3. **Escolha:** as alternativas são ordenadas por tempo estimado, com +30 s por radar no trajeto.
    A recomendada aparece com ★. A penalidade é um critério simples e pode ser ajustada em `CONFIG`.
 4. **Aviso:** a posição é projetada sobre a rota, o que dá a distância até o próximo radar ao longo
@@ -22,6 +22,14 @@ destaque e muda de cor conforme o limite da via.
    O limite vem do radar: perto de um radar com `maxspeed` no OSM (1 km antes até 300 m depois),
    usa-se o valor dele. Fora dessas áreas, vale o limite padrão de 110 km/h (`CONFIG.limitePadraoKmh`),
    e a tela indica a fonte ("radar" ou "padrão").
+
+## Base de radares (`data/radares-br.json`)
+
+- **Atualização automática:** o workflow `.github/workflows/atualizar-radares.yml` roda todo dia 1
+  do mês e grava o arquivo no repositório. Também pode ser disparado manualmente na aba **Actions**.
+- **Atualização local:** `python3 scripts/gerar_radares.py` (só biblioteca padrão do Python).
+- O script não sobrescreve o arquivo se receber menos de 50 radares, para evitar uma base vazia por falha.
+- Os dados são do OpenStreetMap (© colaboradores do OSM, licença ODbL). O app deve manter essa atribuição.
 
 ## Executar
 

@@ -12,6 +12,7 @@
   const CONFIG = {
     nominatim: 'https://nominatim.openstreetmap.org/search',
     osrm: 'https://router.project-osrm.org/route/v1/driving',
+    baseLocal: 'data/radares-br.json',
     overpassServidores: [
       'https://overpass-api.de/api/interpreter',
       'https://overpass.kumi.systems/api/interpreter',
@@ -49,6 +50,8 @@
     escolhida: -1,
     radares: new Map(),           // id -> radar
     blocos: new Set(),
+    baseLocal: false,             // base de radares do Brasil carregada do arquivo local
+    baseInfo: null,
     blocoLivreFeito: false,
     avisados: new Set(),
     viagem: false,
@@ -354,6 +357,23 @@
     return melhor ? { valor: melhor.rd.limite, fonte: 'radar' } : padrao;
   }
 
+  // Base de radares do Brasil, gerada por scripts/gerar_radares.py e publicada junto com o app.
+  // Se o arquivo existir, o Overpass não é consultado durante o traçado.
+  async function carregarBaseLocal() {
+    try {
+      const r = await fetch(CONFIG.baseLocal, { cache: 'no-cache' });
+      if (!r.ok) return false;
+      const j = await r.json();
+      for (const rd of j.radares) S.radares.set(rd.id, rd);
+      S.baseLocal = true;
+      S.baseInfo = { total: j.total ?? j.radares.length, gerado: j.gerado_em };
+      setStatus(`Base de radares carregada: ${S.baseInfo.total} radares.`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   // ---------- traçar e escolher trajeto ----------
   async function tracar() {
     const oTxt = el.origem.value.trim(), dTxt = el.destino.value.trim();
@@ -374,8 +394,9 @@
       mudarBotoes();
 
       // 2) Radares e limites da região (pode falhar sem derrubar o trajeto)
-      const blocos = caixasDe(alts.flatMap(a => a.coords), CONFIG.pedacoRadaresGraus);
-      const falhas = await carregarBlocos(blocos);
+      const falhas = S.baseLocal
+        ? 0
+        : await carregarBlocos(caixasDe(alts.flatMap(a => a.coords), CONFIG.pedacoRadaresGraus));
 
       // 3) Calcula radares por rota, ordena e atualiza a tela
       const rotas = S.alternativas.map(r => {
@@ -637,6 +658,7 @@
   // ---------- inicialização ----------
   document.addEventListener('DOMContentLoaded', () => {
     iniciarMapa();
+    carregarBaseLocal();
     el.tracar.addEventListener('click', tracar);
     el.origem.addEventListener('keydown', e => { if (e.key === 'Enter') el.destino.focus(); });
     el.destino.addEventListener('keydown', e => { if (e.key === 'Enter') tracar(); });
