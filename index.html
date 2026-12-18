@@ -12,7 +12,20 @@
     * { box-sizing: border-box; }
     html, body { margin: 0; height: 100%; background: #0f172a; color: #f8fafc;
                  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
-    #mapa { position: absolute; inset: 0; }
+    /* o mapa é maior que a tela e gira no sentido do carro (modo navegação) */
+    #mapa { position: absolute; left: -50%; top: -50%; width: 200%; height: 200%;
+            transition: transform .5s linear; }
+    #instrucao { position: absolute; top: 120px; left: 8px; right: 8px; z-index: 1000; display: none;
+                 background: #1e3a8a; color: #fff; border-radius: 14px; padding: 12px 14px;
+                 font-size: 19px; font-weight: 700; box-shadow: 0 8px 24px rgba(0,0,0,.4); }
+    #seta { position: absolute; left: 50%; top: 50%; width: 0; height: 0; z-index: 999; display: none;
+            transform: translate(-50%, -50%); border-left: 14px solid transparent; border-right: 14px solid transparent;
+            border-bottom: 34px solid #2563eb; filter: drop-shadow(0 0 3px #fff); }
+    #atrib { position: absolute; right: 6px; bottom: 128px; z-index: 998; display: none; font-size: 10px;
+             opacity: .75; background: rgba(15,23,42,.6); padding: 2px 6px; border-radius: 4px; }
+    body.navegando #instrucao, body.navegando #seta, body.navegando #atrib { display: block; }
+    body.navegando #painel { display: none; }
+    body.navegando #topo { background: rgba(15,23,42,.75); }
 
     /* ---- painel superior: velocidade e próximo radar ---- */
     #topo { position: absolute; top: 0; left: 0; right: 0; z-index: 1000; display: flex; gap: 8px;
@@ -27,7 +40,7 @@
     .caixa-prox { flex: 1; text-align: center; border-radius: 14px; padding: 8px 4px; background: #1e293b; }
     #prox { display: block; font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 6px 0 4px; }
 
-    #alerta { position: absolute; top: 170px; left: 10px; right: 10px; z-index: 1001; background: #dc2626; color: #fff;
+    #alerta { position: absolute; top: 200px; left: 10px; right: 10px; z-index: 1001; background: #dc2626; color: #fff;
               border-radius: 14px; padding: 14px; font-size: 20px; font-weight: 700; text-align: center;
               display: none; box-shadow: 0 10px 30px rgba(0,0,0,.4); }
     #alerta.visivel { display: block; animation: pisca 1s ease-in-out 3; }
@@ -52,6 +65,13 @@
     .alt small { opacity: .8; }
     .alt button { padding: 8px 10px; border: 0; border-radius: 8px; background: #334155; color: #f8fafc; cursor: pointer; }
     .alt.sel button { background: #2563eb; }
+
+    .sugestoes { list-style: none; margin: 4px 0 0; padding: 0; border-radius: 10px; background: #1e293b;
+                 overflow: hidden; }
+    .sugestoes[hidden] { display: none; }
+    .sugestoes li { padding: 10px 12px; font-size: 14px; border-bottom: 1px solid #334155; cursor: pointer; }
+    .sugestoes li:last-child { border-bottom: 0; }
+    .sugestoes li:hover, .sugestoes li.ativa { background: #334155; }
 
     /* ---- base ---- */
     #base { position: absolute; bottom: 0; left: 0; right: 0; z-index: 1000; padding: 8px 10px calc(10px + env(safe-area-inset-bottom));
@@ -81,14 +101,19 @@
   </div>
 
   <div id="alerta" role="alert" aria-live="assertive"></div>
+  <div id="instrucao"></div>
+  <div id="seta"></div>
+  <div id="atrib">© OpenStreetMap</div>
 
   <div id="painel">
     <button id="alternar" type="button">Trajeto ▾</button>
     <div id="corpo">
       <label for="origem">Origem</label>
-      <input id="origem" placeholder="Ex.: Praça da Sé, São Paulo" autocomplete="street-address">
+      <input id="origem" placeholder="Ex.: Praça da Sé, São Paulo" autocomplete="off">
+      <ul id="sugOrigem" class="sugestoes" hidden></ul>
       <label for="destino">Destino</label>
       <input id="destino" placeholder="Ex.: Rodoviária de Campinas" autocomplete="off">
+      <ul id="sugDestino" class="sugestoes" hidden></ul>
       <button id="tracar" class="botao" type="button">Traçar trajeto</button>
       <div id="alternativas"></div>
     </div>

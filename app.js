@@ -11,6 +11,7 @@
 
   const CONFIG = {
     nominatim: 'https://nominatim.openstreetmap.org/search',
+    autocomplete: { url: 'https://photon.komoot.io/api/', minChars: 3, limite: 6, atrasoMs: 350 },
     osrm: 'https://router.project-osrm.org/route/v1/driving',
     baseLocal: 'data/radares-br.json',
     overpassServidores: [
@@ -29,6 +30,7 @@
     pausaConsultaMs: 600,         // pausa entre consultas à Overpass
     toleranciaSentidoGraus: 60,
     filtrarSentido: true,         // usa a tag direction do OSM, quando existir
+    girarMapa: true,              // modo navegação: o mapa gira no sentido do carro (como o Waze)
     limitePadraoKmh: 110,         // limite usado fora das áreas de radar
     janelaRadarAntesM: 1000,      // o limite do radar vale a partir de 1 km antes dele...
     janelaRadarDepoisM: 300,      // ...e até 300 m depois
@@ -41,7 +43,7 @@
     vel: $('vel'), limite: $('limite'), caixaVel: $('caixa-vel'), prox: $('prox'), faltam: $('faltam'),
     alerta: $('alerta'), status: $('status'), origem: $('origem'), destino: $('destino'),
     tracar: $('tracar'), alternativas: $('alternativas'), simular: $('simular'), iniciar: $('iniciar'),
-    alternar: $('alternar'), corpo: $('corpo')
+    alternar: $('alternar'), corpo: $('corpo'), mapa: $('mapa'), instrucao: $('instrucao')
   };
 
   // ---------- estado ----------
@@ -52,6 +54,7 @@
     blocos: new Set(),
     baseLocal: false,             // base de radares do Brasil carregada do arquivo local
     baseInfo: null,
+    escolhas: { origem: null, destino: null }, // localidade escolhida na lista de sugestões
     blocoLivreFeito: false,
     avisados: new Set(),
     viagem: false,
@@ -132,7 +135,7 @@
 
   // ---------- mapa ----------
   function iniciarMapa() {
-    map = L.map('mapa', { zoomControl: false }).setView([-15.79, -47.88], 5);
+    map = L.map('mapa', { zoomControl: false, attributionControl: false }).setView([-15.79, -47.88], 5);
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19, attribution: '&copy; OpenStreetMap'
     }).addTo(map);
@@ -153,7 +156,7 @@
   }
 
   async function buscarRotas(o, d) {
-    const url = `${CONFIG.osrm}/${o.lon},${o.lat};${d.lon},${d.lat}?overview=full&geometries=geojson&alternatives=true`;
+    const url = `${CONFIG.osrm}/${o.lon},${o.lat};${d.lon},${d.lat}?overview=full&geometries=geojson&alternatives=true&steps=true`;
     const r = await fetch(url);
     if (!r.ok) throw new Error('Roteamento HTTP ' + r.status);
     const j = await r.json();
@@ -161,8 +164,35 @@
     return j.routes.map(rt => ({
       coords: rt.geometry.coordinates.map(([lon, lat]) => [lat, lon]),
       distanciaM: rt.distance,
-      duracaoS: rt.duration
+      duracaoS: rt.duration,
+      passos: (rt.legs?.[0]?.steps ?? []).map(st => ({
+        tipo: st.maneuver.type,
+        mod: st.maneuver.modifier,
+        nome: st.name,
+        loc: [st.maneuver.location[1], st.maneuver.location[0]]
+      }))
     }));
+  }
+
+  // Texto de uma manobra do OSRM em português
+  function textoManobra(ps) {
+    const lados = {
+      left: 'à esquerda', right: 'à direita', 'slight left': 'levemente à esquerda',
+      'slight right': 'levemente à direita', 'sharp left': 'bem à esquerda', 'sharp right': 'bem à direita',
+      straight: 'em frente', uturn: 'faça o retorno'
+    };
+    const via = ps.nome ? ` na ${ps.nome}` : '';
+    switch (ps.tipo) {
+      case 'depart': return `Siga${via}`;
+      case 'arrive': return 'Você chegou ao destino';
+      case 'roundabout':
+      case 'rotary': return `Entre na rotatória${via}`;
+      case 'fork': return `Mantenha-se ${lados[ps.mod] ?? ''}${via}`.trim();
+      case 'merge': return `Entre${via}`;
+      default:
+        if (ps.mod === 'straight' || ps.tipo === 'continue' || ps.tipo === 'new name') return `Siga em frente${via}`;
+        return `Vire ${lados[ps.mod] ?? ''}${via}`.trim();
+    }
   }
 
   function montarRota(alt) {
@@ -173,12 +203,16 @@
       bb.s = Math.min(bb.s, c[i][0]); bb.n = Math.max(bb.n, c[i][0]);
       bb.w = Math.min(bb.w, c[i][1]); bb.e = Math.max(bb.e, c[i][1]);
     }
-    return { coords: c, cum, distanciaM: alt.distanciaM, duracaoS: alt.duracaoS, bb, radares: [], custo: 0, recomendada: false };
+    const r = { coords: c, cum, distanciaM: alt.distanciaM, duracaoS: alt.duracaoS, bb, radares: [], custo: 0, recomendada: false, passos: [] };
+    r.passos = (alt.passos || [])
+      .map(ps => ({ texto: textoManobra(ps), s: encontrarNaRota(r, { lat: ps.loc[0], lon: ps.loc[1] }).s }))
+      .sort((a, b) => a.s - b.s);
+    return r;
   }
 
   // Projeta p na rota: distância até ela, posição ao longo (s, em m), rumo do trecho
   function encontrarNaRota(rota, p) {
-    let melhor = { dist: Infinity, s: 0, rumo: 0 };
+    let melhor = { dist: Infinity, s: 0, rumo: 0, idx: 0 };
     const c = rota.coords;
     for (let i = 0; i < c.length - 1; i++) {
       const pr = projetar(p, c[i], c[i + 1]);
@@ -186,7 +220,8 @@
         melhor = {
           dist: pr.dist,
           s: rota.cum[i] + pr.t * (rota.cum[i + 1] - rota.cum[i]),
-          rumo: rumoEntre(c[i], c[i + 1])
+          rumo: rumoEntre(c[i], c[i + 1]),
+          idx: i
         };
       }
     }
@@ -374,6 +409,84 @@
     }
   }
 
+  // ---------- autocompletar de localidades (Photon, dados do OSM) ----------
+  function rotuloLocal(p) {
+    const partes = [p.name, p.city || p.town || p.village || p.district, p.state];
+    return [...new Set(partes.filter(Boolean))].join(', ');
+  }
+
+  async function buscarLocais(texto) {
+    const c = CONFIG.autocomplete;
+    const url = `${c.url}?q=${encodeURIComponent(texto)}&limit=8&lang=pt&lat=-14.2&lon=-51.9`;
+    const r = await fetch(url);
+    if (!r.ok) return [];
+    const j = await r.json();
+    return j.features
+      .filter(f => (f.properties.countrycode || '').toUpperCase() === 'BR')
+      .slice(0, c.limite)
+      .map(f => ({ texto: rotuloLocal(f.properties), lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0] }))
+      .filter(x => x.texto);
+  }
+
+  function ligarAutocomplete(campo, lista, chave) {
+    let timer = null, itens = [], ativo = -1;
+
+    function esconder() {
+      lista.hidden = true;
+      lista.innerHTML = '';
+      itens = [];
+      ativo = -1;
+    }
+
+    function escolher(item) {
+      campo.value = item.texto;
+      S.escolhas[chave] = { texto: item.texto, lat: item.lat, lon: item.lon };
+      esconder();
+    }
+
+    function marcar(i) {
+      ativo = i;
+      [...lista.children].forEach((li, k) => li.classList.toggle('ativa', k === i));
+    }
+
+    async function atualizar() {
+      const texto = campo.value.trim();
+      if (texto.length < CONFIG.autocomplete.minChars) { esconder(); return; }
+      try {
+        itens = await buscarLocais(texto);
+      } catch {
+        itens = [];
+      }
+      if (campo.value.trim() !== texto) return; // o usuário digitou mais enquanto a busca rodava
+      lista.innerHTML = '';
+      itens.forEach(it => {
+        const li = document.createElement('li');
+        li.textContent = it.texto;
+        // mousedown (e não click) para o campo não perder o foco antes da escolha
+        li.addEventListener('mousedown', ev => { ev.preventDefault(); escolher(it); });
+        lista.appendChild(li);
+      });
+      lista.hidden = itens.length === 0;
+      ativo = -1;
+    }
+
+    campo.addEventListener('input', () => {
+      S.escolhas[chave] = null; // texto mudou: a escolha anterior deixa de valer
+      clearTimeout(timer);
+      timer = setTimeout(atualizar, CONFIG.autocomplete.atrasoMs);
+    });
+
+    campo.addEventListener('keydown', ev => {
+      if (lista.hidden || !itens.length) return;
+      if (ev.key === 'ArrowDown') { ev.preventDefault(); marcar((ativo + 1) % itens.length); }
+      else if (ev.key === 'ArrowUp') { ev.preventDefault(); marcar((ativo - 1 + itens.length) % itens.length); }
+      else if (ev.key === 'Enter' && ativo >= 0) { ev.preventDefault(); escolher(itens[ativo]); }
+      else if (ev.key === 'Escape') esconder();
+    });
+
+    campo.addEventListener('blur', () => setTimeout(esconder, 150));
+  }
+
   // ---------- traçar e escolher trajeto ----------
   async function tracar() {
     const oTxt = el.origem.value.trim(), dTxt = el.destino.value.trim();
@@ -381,7 +494,11 @@
     el.tracar.disabled = true;
     try {
       setStatus('Localizando endereços…');
-      const [o, d] = await Promise.all([geocodificar(oTxt), geocodificar(dTxt)]);
+      const escO = S.escolhas.origem, escD = S.escolhas.destino;
+      const [o, d] = await Promise.all([
+        escO && escO.texto === oTxt ? escO : geocodificar(oTxt),
+        escD && escD.texto === dTxt ? escD : geocodificar(dTxt)
+      ]);
 
       setStatus('Calculando alternativas de rota…');
       const alts = await buscarRotas(o, d);
@@ -511,6 +628,19 @@
       (limite ? ` Limite de ${limite} quilômetros por hora.` : ''));
   }
 
+  // Trecho já percorrido em cinza e trecho restante em azul, a partir da posição atual
+  function desenharPercurso(r, p, idx) {
+    camRotas.clearLayers();
+    const feito = [...r.coords.slice(0, idx + 1), [p.lat, p.lon]];
+    const restante = [[p.lat, p.lon], ...r.coords.slice(idx + 1)];
+    L.polyline(feito, { color: '#94a3b8', weight: 6, opacity: .8 }).addTo(camRotas);
+    L.polyline(restante, { color: '#2563eb', weight: 7, opacity: .95 }).addTo(camRotas);
+  }
+
+  function girarMapa(rumo) {
+    if (CONFIG.girarMapa) el.mapa.style.transform = `rotate(${-rumo}deg)`;
+  }
+
   function atualizarRota(p) {
     const r = rotaAtiva();
     const f = encontrarNaRota(r, p);
@@ -522,6 +652,10 @@
     }
     const s = f.s;
     el.faltam.textContent = `faltam ${fmtDist(r.distanciaM - s)}`;
+    desenharPercurso(r, p, f.idx);
+    const passo = r.passos.find(ps => ps.s >= s - 15);
+    el.instrucao.textContent = r.distanciaM - s < 30 ? 'Você chegou ao destino'
+      : passo ? `Em ${fmtDist(Math.max(0, passo.s - s))}: ${passo.texto}` : 'Siga pela rota';
 
     const prox = r.radares.find(rd => rd.s >= s - 50);
     el.prox.textContent = prox ? fmtDist(Math.max(0, prox.s - s)) : '--';
@@ -560,7 +694,10 @@
     if (rotaAtiva()) atualizarRota(p);
     else atualizarLivre(p, rumo);
 
-    if (S.seguir) map.setView([p.lat, p.lon], Math.max(map.getZoom(), 15), { animate: true });
+    if (S.seguir) {
+      map.setView([p.lat, p.lon], Math.max(map.getZoom(), 17), { animate: true, duration: 0.5 });
+      if (rumo != null && (vel == null || vel > 1)) girarMapa(rumo);
+    }
   }
 
   // Velocidade e rumo a partir do fix anterior (usados quando o GPS não informa)
@@ -632,6 +769,8 @@
     S.seguir = true;
     el.corpo.hidden = true;
     el.alternar.textContent = 'Trajeto ▸';
+    document.body.classList.add('navegando');
+    map.invalidateSize();
     mudarBotoes();
   }
 
@@ -645,6 +784,11 @@
     if ('speechSynthesis' in window) speechSynthesis.cancel();
     S.viagem = false;
     S.modo = null;
+    document.body.classList.remove('navegando');
+    el.mapa.style.transform = '';
+    el.instrucao.textContent = '';
+    map.invalidateSize();
+    if (rotaAtiva()) desenharTrajeto();
     el.alerta.classList.remove('visivel');
     el.vel.textContent = '--';
     el.prox.textContent = '--';
@@ -659,6 +803,8 @@
   document.addEventListener('DOMContentLoaded', () => {
     iniciarMapa();
     carregarBaseLocal();
+    ligarAutocomplete(document.getElementById('origem'), document.getElementById('sugOrigem'), 'origem');
+    ligarAutocomplete(document.getElementById('destino'), document.getElementById('sugDestino'), 'destino');
     el.tracar.addEventListener('click', tracar);
     el.origem.addEventListener('keydown', e => { if (e.key === 'Enter') el.destino.focus(); });
     el.destino.addEventListener('keydown', e => { if (e.key === 'Enter') tracar(); });
