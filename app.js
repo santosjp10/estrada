@@ -20,19 +20,16 @@
 
     alertaM: 500,                 // aviso sonoro a 500 m do radar
     distRadarRotaM: 60,           // radar a até isso da rota conta como radar do trajeto
-    distViaM: 30,                 // distância máxima para casar a posição com uma via
-    foraRotaM: 120,               // acima disso, o app considera que saiu da rota
+    foraRotaM: 120,              // acima disso, o app considera que saiu da rota
     limiteAmareloProp: 0.9,       // amarelo a partir de 90% do limite; vermelho acima do limite
     penalidadeRadarS: 30,         // ordenação das alternativas: +30 s por radar no trajeto
     pedacoRadaresGraus: 0.5,      // blocos de radares no trajeto (só nós, consulta leve; ~55 km)
-    pedacoViasGraus: 0.08,        // área de limites de via, buscada ao redor da posição durante a viagem
     pausaConsultaMs: 600,         // pausa entre consultas à Overpass
     toleranciaSentidoGraus: 60,
     filtrarSentido: true,         // usa a tag direction do OSM, quando existir
-    limitesPadrao: {              // estimativa quando a via não tem maxspeed no OSM (confirme na placa)
-      motorway: 110, trunk: 110, primary: 80, secondary: 60, tertiary: 60, residential: 40, living_street: 20
-    },
-    limitePadraoGeral: 60,
+    limitePadraoKmh: 110,         // limite usado fora das áreas de radar
+    janelaRadarAntesM: 1000,      // o limite do radar vale a partir de 1 km antes dele...
+    janelaRadarDepoisM: 300,      // ...e até 300 m depois
     simPassoM: 5.5,               // simulação: metros por tique de 250 ms (~79 km/h)
     simTiqueMs: 250
   };
@@ -50,12 +47,7 @@
     alternativas: [],
     escolhida: -1,
     radares: new Map(),           // id -> radar
-    vias: [],                     // {id, hw, limite, pts, bb}
-    viaIds: new Set(),
     blocos: new Set(),
-    areasVias: [],                // áreas já consultadas para limites de via
-    viasBusy: false,
-    viasFalhaEm: 0,
     blocoLivreFeito: false,
     avisados: new Set(),
     viagem: false,
@@ -259,40 +251,24 @@
     return { s: p.lat - g, n: p.lat + g, w: p.lon - g, e: p.lon + g };
   }
 
-  // comVias: também busca as vias (limites de velocidade). Consulta mais pesada, usada só em áreas pequenas.
-  async function consultarBloco(b, comVias = false) {
+  // Consulta só os radares (nós) da área. Os limites vêm dos próprios radares.
+  async function consultarBloco(b) {
     const bb = [b.s, b.w, b.n, b.e].map(v => v.toFixed(5)).join(',');
-    const vias = comVias
-      ? `way["highway"~"^(motorway|trunk|primary|secondary|tertiary)$"](${bb});
-         way["highway"]["maxspeed"](${bb});`
-      : '';
     const consulta = `[out:json][timeout:60];
       (
         node["highway"="speed_camera"](${bb});
         node["enforcement"="maxspeed"](${bb});
-        ${vias}
       );
-      out body geom;`;
+      out body;`;
     const j = await consultarOverpass(consulta);
 
     for (const e of j.elements) {
-      if (e.type === 'node') {
-        if (!S.radares.has(e.id)) {
-          S.radares.set(e.id, {
-            id: e.id, lat: e.lat, lon: e.lon,
-            limite: numLimite(e.tags?.maxspeed),
-            sentido: numDir(e.tags?.direction)
-          });
-        }
-      } else if (e.type === 'way' && e.geometry && !S.viaIds.has(e.id)) {
-        S.viaIds.add(e.id);
-        const pts = e.geometry.map(p => [p.lat, p.lon]);
-        const bb = { s: Infinity, n: -Infinity, w: Infinity, e: -Infinity };
-        for (const [la, lo] of pts) {
-          bb.s = Math.min(bb.s, la); bb.n = Math.max(bb.n, la);
-          bb.w = Math.min(bb.w, lo); bb.e = Math.max(bb.e, lo);
-        }
-        S.vias.push({ id: e.id, hw: e.tags?.highway, limite: numLimite(e.tags?.maxspeed), pts, bb });
+      if (e.type === 'node' && !S.radares.has(e.id)) {
+        S.radares.set(e.id, {
+          id: e.id, lat: e.lat, lon: e.lon,
+          limite: numLimite(e.tags?.maxspeed),
+          sentido: numDir(e.tags?.direction)
+        });
       }
     }
   }
@@ -321,15 +297,15 @@
   }
 
   // Consulta os blocos da região. Um bloco que falha não bloqueia os demais nem o traçado da rota.
-  async function carregarBlocos(blocos, comVias = false) {
+  async function carregarBlocos(blocos) {
     let feitos = 0, falhas = 0;
     for (const b of blocos) {
-      const chave = (comVias ? 'v' : 'r') + [b.s, b.w, b.n, b.e].map(v => v.toFixed(3)).join('|');
+      const chave = [b.s, b.w, b.n, b.e].map(v => v.toFixed(3)).join('|');
       if (S.blocos.has(chave)) continue;
       feitos++;
       setStatus(`Consultando radares da região (${feitos}/${blocos.length})…`);
       try {
-        await consultarBloco(b, comVias);
+        await consultarBloco(b);
         S.blocos.add(chave);
       } catch (err) {
         falhas++;
@@ -340,19 +316,31 @@
     return falhas;
   }
 
-  // Limite de velocidade da via onde o ponto está
-  function limiteEm(p) {
-    let melhor = null, dMin = CONFIG.distViaM;
-    for (const v of S.vias) {
-      if (p.lat < v.bb.s - 0.0005 || p.lat > v.bb.n + 0.0005 || p.lon < v.bb.w - 0.0005 || p.lon > v.bb.e + 0.0005) continue;
-      for (let i = 0; i < v.pts.length - 1; i++) {
-        const d = projetar(p, v.pts[i], v.pts[i + 1]).dist;
-        if (d < dMin) { dMin = d; melhor = v; }
+  // Limite de velocidade da posição: o do radar mais próximo na janela dele (se tiver maxspeed);
+  // fora dessa janela, o limite padrão.
+  function limiteParaPosicao(p) {
+    const padrao = { valor: CONFIG.limitePadraoKmh, fonte: 'padrão' };
+    const r = rotaAtiva();
+    if (r) {
+      const f = encontrarNaRota(r, p);
+      if (f.dist > CONFIG.foraRotaM) return padrao;
+      let melhor = null;
+      for (const rd of r.radares) {
+        if (rd.limite == null) continue;
+        const d = rd.s - f.s; // > 0: radar à frente
+        if (d < -CONFIG.janelaRadarDepoisM || d > CONFIG.janelaRadarAntesM) continue;
+        if (!melhor || Math.abs(d) < Math.abs(melhor.d)) melhor = { rd, d };
       }
+      return melhor ? { valor: melhor.rd.limite, fonte: 'radar' } : padrao;
     }
-    if (!melhor) return null;
-    if (melhor.limite != null) return { valor: melhor.limite, fonte: 'placa mapeada' };
-    return { valor: CONFIG.limitesPadrao[melhor.hw] ?? CONFIG.limitePadraoGeral, fonte: 'estimado pela via' };
+    let melhor = null;
+    for (const rd of S.radares.values()) {
+      if (rd.limite == null) continue;
+      const d = distanciaM(p, rd);
+      if (d > CONFIG.janelaRadarAntesM) continue;
+      if (!melhor || d < melhor.d) melhor = { rd, d };
+    }
+    return melhor ? { valor: melhor.rd.limite, fonte: 'radar' } : padrao;
   }
 
   // ---------- traçar e escolher trajeto ----------
@@ -529,30 +517,9 @@
     }
   }
 
-  // Busca os limites de via ao redor da posição, só quando ela sai da última área consultada
-  async function garantirVias(p) {
-    const margem = 0.01;
-    const dentro = S.areasVias.some(a =>
-      p.lat > a.s + margem && p.lat < a.n - margem && p.lon > a.w + margem && p.lon < a.e - margem);
-    if (dentro || S.viasBusy) return;
-    if (Date.now() - S.viasFalhaEm < 20000) return; // espera antes de tentar de novo após falha
-    S.viasBusy = true;
-    const b = blocoAoRedor(p, CONFIG.pedacoViasGraus);
-    try {
-      await consultarBloco(b, true);
-      S.areasVias.push(b);
-    } catch (err) {
-      S.viasFalhaEm = Date.now();
-      console.warn('Limites de via não carregados:', err.message);
-    } finally {
-      S.viasBusy = false;
-    }
-  }
-
   // ---------- processamento de cada posição (GPS ou simulação) ----------
   function processar(p, vel, rumo) {
-    if (S.viagem) garantirVias(p);
-    const limite = limiteEm(p);
+    const limite = limiteParaPosicao(p);
     S.limiteAtual = limite;
     marcUsuario.setLatLng([p.lat, p.lon]).addTo(map);
     atualizarVelocidade(vel, limite);

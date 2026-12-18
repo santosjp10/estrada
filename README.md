@@ -8,8 +8,8 @@ destaque e muda de cor conforme o limite da via.
 
 1. **Trajeto:** os endereços são convertidos em coordenadas pelo Nominatim (OpenStreetMap). O OSRM
    calcula as rotas alternativas, com distância e tempo.
-2. **Radares e limites:** a Overpass API busca, em blocos de ~17 km ao longo da rota, os nós
-   `highway=speed_camera` e `enforcement=maxspeed` e as vias com `maxspeed`.
+2. **Radares:** a Overpass API busca, em células de ~55 km ao longo da rota, os nós
+   `highway=speed_camera` e `enforcement=maxspeed`.
 3. **Escolha:** as alternativas são ordenadas por tempo estimado, com +30 s por radar no trajeto.
    A recomendada aparece com ★. A penalidade é um critério simples e pode ser ajustada em `CONFIG`.
 4. **Aviso:** a posição é projetada sobre a rota, o que dá a distância até o próximo radar ao longo
@@ -19,8 +19,9 @@ destaque e muda de cor conforme o limite da via.
    - amarelo: acima de 90% do limite, até o limite;
    - vermelho: acima do limite.
 
-   Sem maxspeed mapeado, o limite é uma estimativa pelo tipo da via (`CONFIG.limitesPadrao`) e a
-   tela informa que é estimado.
+   O limite vem do radar: perto de um radar com `maxspeed` no OSM (1 km antes até 300 m depois),
+   usa-se o valor dele. Fora dessas áreas, vale o limite padrão de 110 km/h (`CONFIG.limitePadraoKmh`),
+   e a tela indica a fonte ("radar" ou "padrão").
 
 ## Executar
 
@@ -39,8 +40,10 @@ Cloudflare Pages) e escolha "Adicionar à tela inicial".
 
 - **Cobertura:** a qualidade depende do OSM na sua região. Radares móveis e recém-instalados
   geralmente não estão mapeados. Lombadas eletrônicas costumam estar sob outras tags.
-- **Limites estimados:** a tabela de limites por tipo de via (`limitesPadrao`) é uma aproximação.
-  Confirme os valores na legislação e nas placas antes de confiar nela.
+- **Limite padrão:** 110 km/h fora das áreas de radar não vale para trechos urbanos nem para
+  muitas rodovias com limite menor. Quando o trecho não for uma rodovia de 110, ajuste
+  `CONFIG.limitePadraoKmh` ou confira a placa. Os limites dos radares vêm do OSM, então podem estar
+  ausentes ou desatualizados.
 - **Convenção de `direction`:** o filtro de sentido assume que o radar aponta para o tráfego que se
   aproxima. Valide com radares conhecidos (`filtrarSentido: false` desliga o filtro).
 - **Uso de serviços públicos:** Nominatim, OSRM e Overpass são serviços compartilhados, com limites
