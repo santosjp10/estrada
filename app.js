@@ -12,7 +12,11 @@
   const CONFIG = {
     nominatim: 'https://nominatim.openstreetmap.org/search',
     osrm: 'https://router.project-osrm.org/route/v1/driving',
-    overpass: 'https://overpass-api.de/api/interpreter',
+    overpassServidores: [
+      'https://overpass-api.de/api/interpreter',
+      'https://overpass.kumi.systems/api/interpreter',
+      'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+    ],
 
     alertaM: 500,                 // aviso sonoro a 500 m do radar
     distRadarRotaM: 60,           // radar a até isso da rota conta como radar do trajeto
@@ -20,7 +24,7 @@
     foraRotaM: 120,               // acima disso, o app considera que saiu da rota
     limiteAmareloProp: 0.9,       // amarelo a partir de 90% do limite; vermelho acima do limite
     penalidadeRadarS: 30,         // ordenação das alternativas: +30 s por radar no trajeto
-    pedacoGraus: 0.15,            // tamanho do bloco de consulta à Overpass (~17 km)
+    pedacoGraus: 0.1,             // tamanho do bloco de consulta à Overpass (~11 km)
     pausaConsultaMs: 1200,        // pausa entre consultas à Overpass
     toleranciaSentidoGraus: 60,
     filtrarSentido: true,         // usa a tag direction do OSM, quando existir
@@ -247,13 +251,7 @@
         way["highway"]["maxspeed"](${bb});
       );
       out body geom;`;
-    const r = await fetch(CONFIG.overpass, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: 'data=' + encodeURIComponent(consulta)
-    });
-    if (!r.ok) throw new Error('Overpass HTTP ' + r.status);
-    const j = await r.json();
+    const j = await consultarOverpass(consulta);
 
     for (const e of j.elements) {
       if (e.type === 'node') {
@@ -277,17 +275,47 @@
     }
   }
 
+  // Tenta cada servidor Overpass; repete em erros temporários (502, 503, 504, 429) com espera crescente
+  async function consultarOverpass(consulta) {
+    let ultimoErro = null;
+    for (const url of CONFIG.overpassServidores) {
+      for (let tentativa = 0; tentativa < 2; tentativa++) {
+        try {
+          const r = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: 'data=' + encodeURIComponent(consulta)
+          });
+          if (r.ok) return await r.json();
+          ultimoErro = new Error('HTTP ' + r.status);
+          if (![429, 502, 503, 504].includes(r.status)) break; // erro definitivo: troca de servidor
+        } catch (err) {
+          ultimoErro = err; // rede ou CORS
+        }
+        await sleep(1500 * (tentativa + 1));
+      }
+    }
+    throw new Error('Overpass indisponível (' + (ultimoErro?.message || 'sem resposta') + ')');
+  }
+
+  // Consulta os blocos da região. Um bloco que falha não bloqueia os demais nem o traçado da rota.
   async function carregarBlocos(blocos) {
-    let feitos = 0;
+    let feitos = 0, falhas = 0;
     for (const b of blocos) {
       const chave = [b.s, b.w, b.n, b.e].map(v => v.toFixed(3)).join('|');
       if (S.blocos.has(chave)) continue;
       feitos++;
       setStatus(`Consultando radares e limites da região (${feitos}/${blocos.length})…`);
-      await consultarBloco(b);
-      S.blocos.add(chave);
+      try {
+        await consultarBloco(b);
+        S.blocos.add(chave);
+      } catch (err) {
+        falhas++;
+        console.warn('Bloco não carregado:', err.message);
+      }
       await sleep(CONFIG.pausaConsultaMs);
     }
+    return falhas;
   }
 
   // Limite de velocidade da via onde o ponto está
@@ -317,11 +345,19 @@
       setStatus('Calculando alternativas de rota…');
       const alts = await buscarRotas(o, d);
 
-      const blocos = alts.flatMap(a => blocosDe(a.coords));
-      await carregarBlocos(blocos);
+      // 1) Mostra as rotas já: não depende do Overpass
+      S.alternativas = alts.map(a => montarRota(a));
+      S.escolhida = 0;
+      renderAlternativas();
+      desenharTrajeto();
+      mudarBotoes();
 
-      const rotas = alts.map(a => {
-        const r = montarRota(a);
+      // 2) Radares e limites da região (pode falhar sem derrubar o trajeto)
+      const blocos = alts.flatMap(a => blocosDe(a.coords));
+      const falhas = await carregarBlocos(blocos);
+
+      // 3) Calcula radares por rota, ordena e atualiza a tela
+      const rotas = S.alternativas.map(r => {
         r.radares = radaresNaRota(r);
         r.custo = r.duracaoS + r.radares.length * CONFIG.penalidadeRadarS;
         return r;
@@ -334,7 +370,11 @@
       renderAlternativas();
       desenharTrajeto();
       mudarBotoes();
-      setStatus(`${rotas.length} alternativa(s). Recomendada: ${fmtDist(rotas[0].distanciaM)}, ${fmtTempo(rotas[0].duracaoS)}, ${rotas[0].radares.length} radar(es).`);
+
+      const resumo = `Recomendada: ${fmtDist(rotas[0].distanciaM)}, ${fmtTempo(rotas[0].duracaoS)}, ${rotas[0].radares.length} radar(es).`;
+      setStatus(falhas
+        ? `${resumo} Atenção: ${falhas} bloco(s) de radares não carregaram; toque em Traçar de novo.`
+        : `${rotas.length} alternativa(s). ${resumo}`);
     } catch (err) {
       setStatus(err.message || 'Falha ao traçar o trajeto.');
     } finally {
