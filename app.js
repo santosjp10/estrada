@@ -24,8 +24,9 @@
     foraRotaM: 120,               // acima disso, o app considera que saiu da rota
     limiteAmareloProp: 0.9,       // amarelo a partir de 90% do limite; vermelho acima do limite
     penalidadeRadarS: 30,         // ordenação das alternativas: +30 s por radar no trajeto
-    pedacoGraus: 0.1,             // tamanho do bloco de consulta à Overpass (~11 km)
-    pausaConsultaMs: 1200,        // pausa entre consultas à Overpass
+    pedacoRadaresGraus: 0.5,      // blocos de radares no trajeto (só nós, consulta leve; ~55 km)
+    pedacoViasGraus: 0.08,        // área de limites de via, buscada ao redor da posição durante a viagem
+    pausaConsultaMs: 600,         // pausa entre consultas à Overpass
     toleranciaSentidoGraus: 60,
     filtrarSentido: true,         // usa a tag direction do OSM, quando existir
     limitesPadrao: {              // estimativa quando a via não tem maxspeed no OSM (confirme na placa)
@@ -52,6 +53,9 @@
     vias: [],                     // {id, hw, limite, pts, bb}
     viaIds: new Set(),
     blocos: new Set(),
+    areasVias: [],                // áreas já consultadas para limites de via
+    viasBusy: false,
+    viasFalhaEm: 0,
     blocoLivreFeito: false,
     avisados: new Set(),
     viagem: false,
@@ -221,13 +225,13 @@
   }
 
   // ---------- dados: Overpass ----------
-  function blocosDe(coords) {
+  function blocosDe(coords, maxGraus) {
     const blocos = [];
     let b = null;
     for (const [lat, lon] of coords) {
       if (!b) { b = { s: lat, n: lat, w: lon, e: lon }; blocos.push(b); continue; }
       const s = Math.min(b.s, lat), n = Math.max(b.n, lat), w = Math.min(b.w, lon), e = Math.max(b.e, lon);
-      if (n - s > CONFIG.pedacoGraus || e - w > CONFIG.pedacoGraus) {
+      if (n - s > maxGraus || e - w > maxGraus) {
         b = { s: lat, n: lat, w: lon, e: lon };
         blocos.push(b);
       } else {
@@ -237,18 +241,36 @@
     return blocos.map(x => ({ s: x.s - 0.003, w: x.w - 0.003, n: x.n + 0.003, e: x.e + 0.003 }));
   }
 
+  // Divide a área das rotas em células fixas de tamanho `tam` graus. Células repetidas entre
+  // alternativas são consultadas uma só vez.
+  function gradeDe(coords, tam) {
+    const celulas = new Map();
+    for (const [lat, lon] of coords) {
+      const i = Math.floor(lat / tam), j = Math.floor(lon / tam);
+      const chave = i + '|' + j;
+      if (!celulas.has(chave)) {
+        celulas.set(chave, { s: i * tam - 0.01, n: (i + 1) * tam + 0.01, w: j * tam - 0.01, e: (j + 1) * tam + 0.01 });
+      }
+    }
+    return [...celulas.values()];
+  }
+
   function blocoAoRedor(p, g = 0.07) {
     return { s: p.lat - g, n: p.lat + g, w: p.lon - g, e: p.lon + g };
   }
 
-  async function consultarBloco(b) {
+  // comVias: também busca as vias (limites de velocidade). Consulta mais pesada, usada só em áreas pequenas.
+  async function consultarBloco(b, comVias = false) {
     const bb = [b.s, b.w, b.n, b.e].map(v => v.toFixed(5)).join(',');
+    const vias = comVias
+      ? `way["highway"~"^(motorway|trunk|primary|secondary|tertiary)$"](${bb});
+         way["highway"]["maxspeed"](${bb});`
+      : '';
     const consulta = `[out:json][timeout:60];
       (
         node["highway"="speed_camera"](${bb});
         node["enforcement"="maxspeed"](${bb});
-        way["highway"~"^(motorway|trunk|primary|secondary|tertiary)$"](${bb});
-        way["highway"]["maxspeed"](${bb});
+        ${vias}
       );
       out body geom;`;
     const j = await consultarOverpass(consulta);
@@ -299,15 +321,15 @@
   }
 
   // Consulta os blocos da região. Um bloco que falha não bloqueia os demais nem o traçado da rota.
-  async function carregarBlocos(blocos) {
+  async function carregarBlocos(blocos, comVias = false) {
     let feitos = 0, falhas = 0;
     for (const b of blocos) {
-      const chave = [b.s, b.w, b.n, b.e].map(v => v.toFixed(3)).join('|');
+      const chave = (comVias ? 'v' : 'r') + [b.s, b.w, b.n, b.e].map(v => v.toFixed(3)).join('|');
       if (S.blocos.has(chave)) continue;
       feitos++;
-      setStatus(`Consultando radares e limites da região (${feitos}/${blocos.length})…`);
+      setStatus(`Consultando radares da região (${feitos}/${blocos.length})…`);
       try {
-        await consultarBloco(b);
+        await consultarBloco(b, comVias);
         S.blocos.add(chave);
       } catch (err) {
         falhas++;
@@ -353,7 +375,7 @@
       mudarBotoes();
 
       // 2) Radares e limites da região (pode falhar sem derrubar o trajeto)
-      const blocos = alts.flatMap(a => blocosDe(a.coords));
+      const blocos = gradeDe(alts.flatMap(a => a.coords), CONFIG.pedacoRadaresGraus);
       const falhas = await carregarBlocos(blocos);
 
       // 3) Calcula radares por rota, ordena e atualiza a tela
@@ -507,8 +529,29 @@
     }
   }
 
+  // Busca os limites de via ao redor da posição, só quando ela sai da última área consultada
+  async function garantirVias(p) {
+    const margem = 0.01;
+    const dentro = S.areasVias.some(a =>
+      p.lat > a.s + margem && p.lat < a.n - margem && p.lon > a.w + margem && p.lon < a.e - margem);
+    if (dentro || S.viasBusy) return;
+    if (Date.now() - S.viasFalhaEm < 20000) return; // espera antes de tentar de novo após falha
+    S.viasBusy = true;
+    const b = blocoAoRedor(p, CONFIG.pedacoViasGraus);
+    try {
+      await consultarBloco(b, true);
+      S.areasVias.push(b);
+    } catch (err) {
+      S.viasFalhaEm = Date.now();
+      console.warn('Limites de via não carregados:', err.message);
+    } finally {
+      S.viasBusy = false;
+    }
+  }
+
   // ---------- processamento de cada posição (GPS ou simulação) ----------
   function processar(p, vel, rumo) {
+    if (S.viagem) garantirVias(p);
     const limite = limiteEm(p);
     S.limiteAtual = limite;
     marcUsuario.setLatLng([p.lat, p.lon]).addTo(map);
