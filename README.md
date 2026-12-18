@@ -13,15 +13,23 @@ destaque e muda de cor conforme o limite da via.
 3. **Escolha:** as alternativas são ordenadas por tempo estimado, com +30 s por radar no trajeto.
    A recomendada aparece com ★. A penalidade é um critério simples e pode ser ajustada em `CONFIG`.
 4. **Aviso:** a posição é projetada sobre a rota, o que dá a distância até o próximo radar ao longo
-   do trajeto. Quando faltam 500 m, o app fala e vibra, uma vez por radar.
-5. **Velocidade:** o número é grande e muda de cor conforme o limite da via:
-   - verde: até o limite;
-   - amarelo: acima de 90% do limite, até o limite;
-   - vermelho: acima do limite.
+   do trajeto. O aviso por voz e vibração vem a 500 m ou com 25 s de antecedência, o que for maior
+   (a 110 km/h, cerca de 760 m). Se, a menos de 300 m do radar, a velocidade estiver acima do limite,
+   o app pede para reduzir. Radares em par (um por sentido, a poucos metros) geram um aviso só.
+5. **Velocidade:** em km/h (o GPS entrega m/s; o app converte). O número muda de cor conforme o limite:
+   verde até 90% do limite, amarelo entre 90% e o limite, vermelho acima.
 
-   O limite vem do radar: perto de um radar com `maxspeed` no OSM (1 km antes até 300 m depois),
-   usa-se o valor dele. Fora dessas áreas, vale o limite padrão de 110 km/h (`CONFIG.limitePadraoKmh`),
-   e a tela indica a fonte ("radar" ou "padrão").
+   Perto de um radar com `maxspeed` no OSM (1 km antes até 300 m depois), vale o limite dele.
+   Fora dessas áreas o app não inventa limite: toque na caixa de velocidade para escolher o limite
+   da via (40, 60, 80, 100, 110 ou desconhecido). A escolha fica salva no aparelho.
+6. **Navegação:** instruções de manobra na tela e por voz (um aviso antes, outro na hora), hora de
+   chegada estimada e recálculo automático ao sair da rota (com internet). Fora da rota, os avisos de
+   radar continuam pelo entorno. O botão ⌖ usa a posição atual como origem; ◎ volta a seguir o carro
+   depois de arrastar o mapa.
+7. **Sem internet:** depois do primeiro acesso, o app abre sem rede. A casca, o Leaflet (em `vendor/`)
+   e a base de radares ficam no cache do service worker; o último trajeto fica salvo no aparelho por
+   3 dias, e os tiles já vistos ficam guardados (até 1.500). Trace o trajeto antes de sair, com sinal.
+   Sem rede não há recálculo nem tiles novos, mas os avisos de radar seguem.
 
 ## Base de radares (`data/radares-br.json`)
 
@@ -48,10 +56,10 @@ Cloudflare Pages) e escolha "Adicionar à tela inicial".
 
 - **Cobertura:** a qualidade depende do OSM na sua região. Radares móveis e recém-instalados
   geralmente não estão mapeados. Lombadas eletrônicas costumam estar sob outras tags.
-- **Limite padrão:** 110 km/h fora das áreas de radar não vale para trechos urbanos nem para
-  muitas rodovias com limite menor. Quando o trecho não for uma rodovia de 110, ajuste
-  `CONFIG.limitePadraoKmh` ou confira a placa. Os limites dos radares vêm do OSM, então podem estar
-  ausentes ou desatualizados.
+- **Limite fora dos radares:** é o que o motorista escolhe; o app não lê o limite da via. Os limites
+  dos radares vêm do OSM, então podem estar ausentes ou desatualizados. Confira a placa.
+- **Tela ligada:** um PWA não avisa com a tela bloqueada nem em segundo plano (sobretudo no iPhone).
+  O app pede para manter a tela acesa; deixe-o aberto e o celular no carregador.
 - **Convenção de `direction`:** o filtro de sentido assume que o radar aponta para o tráfego que se
   aproxima. Valide com radares conhecidos (`filtrarSentido: false` desliga o filtro).
 - **Uso de serviços públicos:** Nominatim, OSRM e Overpass são serviços compartilhados, com limites

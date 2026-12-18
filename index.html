@@ -7,7 +7,7 @@
   <meta name="mobile-web-app-capable" content="yes">
   <title>Alerta de Radares</title>
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
   <style>
     * { box-sizing: border-box; }
     html, body { margin: 0; height: 100%; background: #0f172a; color: #f8fafc;
@@ -15,22 +15,22 @@
     /* o mapa é maior que a tela e gira no sentido do carro (modo navegação) */
     #mapa { position: absolute; left: -50%; top: -50%; width: 200%; height: 200%;
             transition: transform .5s linear; }
-    #instrucao { position: absolute; top: 120px; left: 8px; right: 8px; z-index: 1000; display: none;
+    #instrucao { position: absolute; top: 150px; left: 8px; right: 8px; z-index: 1000; display: none;
                  background: #1e3a8a; color: #fff; border-radius: 14px; padding: 12px 14px;
                  font-size: 19px; font-weight: 700; box-shadow: 0 8px 24px rgba(0,0,0,.4); }
     #seta { position: absolute; left: 50%; top: 50%; width: 0; height: 0; z-index: 999; display: none;
             transform: translate(-50%, -50%); border-left: 14px solid transparent; border-right: 14px solid transparent;
             border-bottom: 34px solid #2563eb; filter: drop-shadow(0 0 3px #fff); }
-    #atrib { position: absolute; right: 6px; bottom: 128px; z-index: 998; display: none; font-size: 10px;
+    #atrib { position: absolute; right: 6px; bottom: 112px; z-index: 998; display: block; font-size: 10px;
              opacity: .75; background: rgba(15,23,42,.6); padding: 2px 6px; border-radius: 4px; }
-    body.navegando #instrucao, body.navegando #seta, body.navegando #atrib { display: block; }
+    body.navegando #instrucao, body.navegando #seta, body.navegando #centralizar { display: block; }
     body.navegando #painel { display: none; }
     body.navegando #topo { background: rgba(15,23,42,.75); }
 
     /* ---- painel superior: velocidade e próximo radar ---- */
     #topo { position: absolute; top: 0; left: 0; right: 0; z-index: 1000; display: flex; gap: 8px;
             padding: 8px; background: rgba(15,23,42,.92); }
-    #caixa-vel { flex: 1.25; text-align: center; border-radius: 14px; padding: 6px 4px; background: #334155;
+    #caixa-vel { cursor: pointer; flex: 1.25; text-align: center; border-radius: 14px; padding: 6px 4px; background: #334155;
                  transition: background-color .2s; }
     #caixa-vel.verde    { background: #16a34a; color: #f0fdf4; }
     #caixa-vel.amarelo  { background: #eab308; color: #1c1917; }
@@ -40,7 +40,7 @@
     .caixa-prox { flex: 1; text-align: center; border-radius: 14px; padding: 8px 4px; background: #1e293b; }
     #prox { display: block; font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; margin: 6px 0 4px; }
 
-    #alerta { position: absolute; top: 200px; left: 10px; right: 10px; z-index: 1001; background: #dc2626; color: #fff;
+    #alerta { position: absolute; top: 232px; left: 10px; right: 10px; z-index: 1001; background: #dc2626; color: #fff;
               border-radius: 14px; padding: 14px; font-size: 20px; font-weight: 700; text-align: center;
               display: none; box-shadow: 0 10px 30px rgba(0,0,0,.4); }
     #alerta.visivel { display: block; animation: pisca 1s ease-in-out 3; }
@@ -82,6 +82,16 @@
     #iniciar { background: #22c55e; color: #052e16; font-weight: 700; font-size: 18px; }
     #iniciar.parar { background: #475569; color: #f8fafc; }
     #simular { background: #334155; }
+    #rede { position: absolute; bottom: 112px; left: 8px; z-index: 1002;
+            background: #78350f; color: #fef3c7; font-size: 12px; padding: 4px 10px; border-radius: 999px; }
+    #rede[hidden] { display: none; }
+    #centralizar { position: absolute; right: 10px; bottom: 140px; z-index: 1000; display: none; width: 48px; height: 48px;
+                   border-radius: 50%; border: 0; background: #1e293b; color: #f8fafc; font-size: 22px;
+                   box-shadow: 0 4px 12px rgba(0,0,0,.4); cursor: pointer; }
+    .linha-campo { display: flex; gap: 6px; }
+    .linha-campo input { flex: 1; }
+    #minhaPos { flex: 0 0 auto; padding: 0 12px; border: 0; border-radius: 10px; background: #334155; color: #f8fafc;
+                font-size: 18px; cursor: pointer; }
   </style>
 </head>
 <body>
@@ -91,7 +101,7 @@
     <div id="caixa-vel" class="neutra">
       <span class="rotulo">velocidade · km/h</span>
       <strong id="vel">--</strong>
-      <span class="rotulo" id="limite">limite: --</span>
+      <span class="rotulo" id="limite">limite ? · toque</span>
     </div>
     <div class="caixa-prox">
       <span class="rotulo">próximo radar</span>
@@ -103,13 +113,18 @@
   <div id="alerta" role="alert" aria-live="assertive"></div>
   <div id="instrucao"></div>
   <div id="seta"></div>
-  <div id="atrib">© OpenStreetMap</div>
+  <div id="atrib">© colaboradores do OpenStreetMap</div>
+  <div id="rede" hidden>Sem internet · avisos de radar seguem ativos</div>
+  <button id="centralizar" type="button" aria-label="Voltar a seguir a posição">◎</button>
 
   <div id="painel">
     <button id="alternar" type="button">Trajeto ▾</button>
     <div id="corpo">
       <label for="origem">Origem</label>
-      <input id="origem" placeholder="Ex.: Praça da Sé, São Paulo" autocomplete="off">
+      <div class="linha-campo">
+        <input id="origem" placeholder="Ex.: Praça da Sé, São Paulo" autocomplete="off">
+        <button id="minhaPos" type="button" aria-label="Usar minha posição" title="Usar minha posição">⌖</button>
+      </div>
       <ul id="sugOrigem" class="sugestoes" hidden></ul>
       <label for="destino">Destino</label>
       <input id="destino" placeholder="Ex.: Rodoviária de Campinas" autocomplete="off">
@@ -123,11 +138,11 @@
     <div id="status">Informe origem e destino para traçar o trajeto.</div>
     <div class="linha-botoes">
       <button id="simular" class="botao" type="button" disabled>Simular</button>
-      <button id="iniciar" class="botao" type="button">Iniciar viagem</button>
+      <button id="iniciar" class="botao" type="button">Só avisos</button>
     </div>
   </div>
 
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="vendor/leaflet/leaflet.js"></script>
   <script src="app.js"></script>
   <script>
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
