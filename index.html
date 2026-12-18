@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>Alerta de Radares</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #0f172a; color: #f8fafc;
+                 font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+    #mapa { position: absolute; inset: 0; }
+
+    #topo { position: absolute; top: 0; left: 0; right: 0; z-index: 1000;
+            display: flex; gap: 8px; padding: 10px; background: rgba(15,23,42,.9); }
+    .caixa { flex: 1; text-align: center; background: #1e293b; border-radius: 12px; padding: 8px 4px; }
+    .caixa small { display: block; font-size: 11px; opacity: .7; text-transform: uppercase; letter-spacing: .04em; }
+    .caixa strong { font-size: 28px; font-variant-numeric: tabular-nums; }
+
+    #alerta { position: absolute; top: 96px; left: 10px; right: 10px; z-index: 1001;
+              background: #dc2626; color: #fff; border-radius: 14px; padding: 16px;
+              font-size: 20px; font-weight: 700; text-align: center; display: none;
+              box-shadow: 0 10px 30px rgba(0,0,0,.4); }
+    #alerta.visivel { display: block; animation: pisca 1s ease-in-out 3; }
+    @keyframes pisca { 50% { opacity: .55; } }
+
+    #base { position: absolute; bottom: 0; left: 0; right: 0; z-index: 1000;
+            padding: 10px 12px calc(12px + env(safe-area-inset-bottom));
+            background: rgba(15,23,42,.92); display: flex; flex-direction: column; gap: 8px; }
+    #status { font-size: 13px; opacity: .85; min-height: 1.2em; }
+    #iniciar { width: 100%; padding: 16px; font-size: 18px; font-weight: 700; border: 0; border-radius: 12px;
+               background: #22c55e; color: #052e16; cursor: pointer; }
+    #iniciar.parar { background: #475569; color: #f8fafc; }
+    #iniciar:disabled { opacity: .5; }
+  </style>
+</head>
+<body>
+  <div id="mapa"></div>
+
+  <div id="topo">
+    <div class="caixa"><small>km/h</small><strong id="vel">--</strong></div>
+    <div class="caixa"><small>próximo radar</small><strong id="prox">--</strong></div>
+    <div class="caixa"><small>radares na área</small><strong id="total">0</strong></div>
+  </div>
+
+  <div id="alerta" role="alert" aria-live="assertive"></div>
+
+  <div id="base">
+    <div id="status">Toque em Iniciar para acompanhar a viagem.</div>
+    <button id="iniciar">Iniciar viagem</button>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="app.js"></script>
+  <script>
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  </script>
+</body>
+</html>

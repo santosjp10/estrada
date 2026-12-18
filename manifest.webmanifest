@@ -1,0 +1,12 @@
+{
+  "name": "Alerta de Radares",
+  "short_name": "Radares",
+  "description": "Avisa a aproximação de radares e lombadas eletrônicas em estradas brasileiras, usando dados do OpenStreetMap.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "lang": "pt-BR",
+  "icons": []
+}
