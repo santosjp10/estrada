@@ -1,6 +1,6 @@
 // Service worker: guarda a casca do app para abrir sem rede.
 // Os dados de radares ficam em localStorage (ver app.js).
-const VERSAO = 'alerta-radares-v1';
+const VERSAO = 'alerta-radares-v2';
 const SHELL = ['./', './index.html', './app.js', './manifest.webmanifest'];
 
 self.addEventListener('install', e => {

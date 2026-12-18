@@ -1,184 +1,413 @@
 /*
- * Alerta de Radares — PWA de apoio à direção.
- * Dados: OpenStreetMap (tags highway=speed_camera e enforcement=maxspeed), via Overpass API.
- * Ao iniciar, o app acompanha a posição (GPS), baixa radares da região e avisa por voz e vibração
- * quando o veículo se aproxima. A tela foi pensada para ser usada de relance: o aviso é por áudio.
+ * Alerta de Radares: PWA de apoio à direção.
+ * Dados: OpenStreetMap (Nominatim para endereços, OSRM para rotas, Overpass para radares e limites de via).
+ *
+ * Fluxo: informar origem e destino -> traçar alternativas -> escolher trajeto -> iniciar viagem.
+ * Durante a viagem: velocidade colorida conforme o limite da via; aviso sonoro 500 m antes de cada radar do trajeto.
+ * Sem trajeto escolhido, o app avisa radares próximos (modo livre).
  */
 (() => {
   'use strict';
 
   const CONFIG = {
+    nominatim: 'https://nominatim.openstreetmap.org/search',
+    osrm: 'https://router.project-osrm.org/route/v1/driving',
     overpass: 'https://overpass-api.de/api/interpreter',
-    raioBuscaM: 10000,          // raio da área baixada a partir da posição
-    rebuscaDistM: 5000,         // baixa de novo ao se afastar isso do centro da última busca
-    cacheChave: 'alerta-radares:cache:v1',
-    cacheValidadeDias: 30,
-    // níveis de aviso, do mais próximo para o mais distante
-    avisos: [
-      { dist: 300, fala: 'Atenção, radar em cerca de trezentos metros' },
-      { dist: 800, fala: 'Radar à frente, a cerca de oitocentos metros' }
-    ],
-    distanciaLimpaM: 1200,      // ao se afastar disso, o radar volta a poder ser anunciado
-    filtrarSentido: true,       // usa a tag direction do OSM, quando existir
-    toleranciaSentidoGraus: 60
+
+    alertaM: 500,                 // aviso sonoro a 500 m do radar
+    distRadarRotaM: 60,           // radar a até isso da rota conta como radar do trajeto
+    distViaM: 30,                 // distância máxima para casar a posição com uma via
+    foraRotaM: 120,               // acima disso, o app considera que saiu da rota
+    limiteAmareloProp: 0.9,       // amarelo a partir de 90% do limite; vermelho acima do limite
+    penalidadeRadarS: 30,         // ordenação das alternativas: +30 s por radar no trajeto
+    pedacoGraus: 0.15,            // tamanho do bloco de consulta à Overpass (~17 km)
+    pausaConsultaMs: 1200,        // pausa entre consultas à Overpass
+    toleranciaSentidoGraus: 60,
+    filtrarSentido: true,         // usa a tag direction do OSM, quando existir
+    limitesPadrao: {              // estimativa quando a via não tem maxspeed no OSM (confirme na placa)
+      motorway: 110, trunk: 110, primary: 80, secondary: 60, tertiary: 60, residential: 40, living_street: 20
+    },
+    limitePadraoGeral: 60,
+    simPassoM: 5.5,               // simulação: metros por tique de 250 ms (~79 km/h)
+    simTiqueMs: 250
+  };
+
+  const $ = id => document.getElementById(id);
+  const el = {
+    vel: $('vel'), limite: $('limite'), caixaVel: $('caixa-vel'), prox: $('prox'), faltam: $('faltam'),
+    alerta: $('alerta'), status: $('status'), origem: $('origem'), destino: $('destino'),
+    tracar: $('tracar'), alternativas: $('alternativas'), simular: $('simular'), iniciar: $('iniciar'),
+    alternar: $('alternar'), corpo: $('corpo')
   };
 
   // ---------- estado ----------
-  let map, marcadorUsuario, camadaRadares;
-  let radares = [];
-  let centroBusca = null;
-  let buscando = false;
-  let posAnterior = null;
-  let watchId = null;
-  let wakeLock = null;
-  const avisado = new Map();    // id do radar -> índice do último nível anunciado
-
-  const el = {
-    vel: document.getElementById('vel'),
-    prox: document.getElementById('prox'),
-    total: document.getElementById('total'),
-    alerta: document.getElementById('alerta'),
-    status: document.getElementById('status'),
-    botao: document.getElementById('iniciar')
+  const S = {
+    alternativas: [],
+    escolhida: -1,
+    radares: new Map(),           // id -> radar
+    vias: [],                     // {id, hw, limite, pts, bb}
+    viaIds: new Set(),
+    blocos: new Set(),
+    blocoLivreFeito: false,
+    avisados: new Set(),
+    viagem: false,
+    modo: null,                   // 'gps' | 'sim'
+    watch: null,
+    simTimer: null,
+    wake: null,
+    ultimoFix: null,
+    limiteAtual: null,
+    seguir: true
   };
 
-  // ---------- geometria ----------
+  let map, camRotas, camRadares, marcUsuario, camPontos;
+
+  // ---------- utilidades ----------
   const rad = g => g * Math.PI / 180;
   const deg = r => r * 180 / Math.PI;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const pair = p => Array.isArray(p) ? { lat: p[0], lon: p[1] } : p;
 
   function distanciaM(a, b) {
+    const A = pair(a), B = pair(b);
     const R = 6371000;
-    const dLat = rad(b.lat - a.lat), dLon = rad(b.lon - a.lon);
-    const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;
+    const dLat = rad(B.lat - A.lat), dLon = rad(B.lon - A.lon);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(A.lat)) * Math.cos(rad(B.lat)) * Math.sin(dLon / 2) ** 2;
     return 2 * R * Math.asin(Math.sqrt(h));
   }
 
-  // rumo (graus, 0 = norte) de a para b
   function rumoEntre(a, b) {
-    const y = Math.sin(rad(b.lon - a.lon)) * Math.cos(rad(b.lat));
-    const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) -
-              Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lon - a.lon));
+    const A = pair(a), B = pair(b);
+    const y = Math.sin(rad(B.lon - A.lon)) * Math.cos(rad(B.lat));
+    const x = Math.cos(rad(A.lat)) * Math.sin(rad(B.lat)) -
+              Math.sin(rad(A.lat)) * Math.cos(rad(B.lat)) * Math.cos(rad(B.lon - A.lon));
     return (deg(Math.atan2(y, x)) + 360) % 360;
   }
 
-  // menor diferença angular entre dois rumos (0..180)
   function difAngulo(a, b) {
     return Math.abs(((a - b) % 360 + 540) % 360 - 180);
   }
 
+  // Projeta p sobre o segmento a-b (arrays [lat, lon]); devolve distância em m e fração t ao longo do segmento
+  function projetar(p, a, b) {
+    const k = Math.cos(rad(p.lat));
+    const ax = (a[1] - p.lon) * k, ay = a[0] - p.lat;
+    const bx = (b[1] - p.lon) * k, by = b[0] - p.lat;
+    const dx = bx - ax, dy = by - ay;
+    const L2 = dx * dx + dy * dy;
+    let t = L2 ? -(ax * dx + ay * dy) / L2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const px = ax + t * dx, py = ay + t * dy;
+    return {
+      t,
+      dist: Math.hypot(px, py) * 111320,
+      lat: a[0] + t * (b[0] - a[0]),
+      lon: a[1] + t * (b[1] - a[1])
+    };
+  }
+
+  const numLimite = v => { const s = String(v ?? '').trim(); return /^\d+$/.test(s) ? Number(s) : null; };
+  const numDir = v => { const n = parseFloat(v); return Number.isFinite(n) ? n : null; };
+
+  function fmtDist(m) {
+    return m >= 1000 ? (m / 1000).toFixed(1).replace('.', ',') + ' km' : Math.round(m) + ' m';
+  }
+  function fmtTempo(s) {
+    const h = Math.floor(s / 3600), min = Math.round((s % 3600) / 60);
+    return h ? `${h} h ${min} min` : `${min} min`;
+  }
+
+  function setStatus(t) { el.status.textContent = t; }
+
+  // Convenção: direction do radar é para onde a câmera aponta; quem vem de frente viaja em direction + 180.
+  // Confirme com radares conhecidos antes de confiar no filtro.
+  function vindoDeFrente(rumo, r) {
+    if (!CONFIG.filtrarSentido || rumo == null || r.sentido == null) return true;
+    return difAngulo(rumo, (r.sentido + 180) % 360) <= CONFIG.toleranciaSentidoGraus;
+  }
+
   // ---------- mapa ----------
   function iniciarMapa() {
-    map = L.map('mapa', { zoomControl: false, attributionControl: true }).setView([-15.79, -47.88], 14);
+    map = L.map('mapa', { zoomControl: false }).setView([-15.79, -47.88], 5);
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap'
+      maxZoom: 19, attribution: '&copy; OpenStreetMap'
     }).addTo(map);
-    camadaRadares = L.layerGroup().addTo(map);
-    marcadorUsuario = L.circleMarker([0, 0], {
-      radius: 8, color: '#fff', weight: 3, fillColor: '#2563eb', fillOpacity: 1
-    });
+    camRotas = L.layerGroup().addTo(map);
+    camRadares = L.layerGroup().addTo(map);
+    camPontos = L.layerGroup().addTo(map);
+    marcUsuario = L.circleMarker([0, 0], { radius: 8, color: '#fff', weight: 3, fillColor: '#2563eb', fillOpacity: 1 });
   }
 
-  function desenharRadares() {
-    camadaRadares.clearLayers();
-    for (const r of radares) {
-      L.circleMarker([r.lat, r.lon], {
-        radius: 7, color: '#7c2d12', weight: 2, fillColor: '#fb923c', fillOpacity: .95
-      }).bindPopup(`Radar${r.limite ? ' — limite ' + r.limite : ''}${r.sentido != null ? ' — sentido ' + r.sentido + '°' : ''}`)
-        .addTo(camadaRadares);
+  // ---------- endereços e rotas ----------
+  async function geocodificar(texto) {
+    const url = `${CONFIG.nominatim}?format=json&limit=1&countrycodes=br&q=${encodeURIComponent(texto)}`;
+    const r = await fetch(url, { headers: { 'Accept-Language': 'pt-BR' } });
+    if (!r.ok) throw new Error('Geocodificação HTTP ' + r.status);
+    const j = await r.json();
+    if (!j.length) throw new Error(`Endereço não encontrado: "${texto}"`);
+    return { lat: +j[0].lat, lon: +j[0].lon, nome: j[0].display_name };
+  }
+
+  async function buscarRotas(o, d) {
+    const url = `${CONFIG.osrm}/${o.lon},${o.lat};${d.lon},${d.lat}?overview=full&geometries=geojson&alternatives=true`;
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('Roteamento HTTP ' + r.status);
+    const j = await r.json();
+    if (j.code !== 'Ok' || !j.routes?.length) throw new Error('Nenhuma rota encontrada entre os pontos.');
+    return j.routes.map(rt => ({
+      coords: rt.geometry.coordinates.map(([lon, lat]) => [lat, lon]),
+      distanciaM: rt.distance,
+      duracaoS: rt.duration
+    }));
+  }
+
+  function montarRota(alt) {
+    const c = alt.coords, cum = [0];
+    const bb = { s: Infinity, n: -Infinity, w: Infinity, e: -Infinity };
+    for (let i = 0; i < c.length; i++) {
+      if (i > 0) cum.push(cum[i - 1] + distanciaM(c[i - 1], c[i]));
+      bb.s = Math.min(bb.s, c[i][0]); bb.n = Math.max(bb.n, c[i][0]);
+      bb.w = Math.min(bb.w, c[i][1]); bb.e = Math.max(bb.e, c[i][1]);
     }
-    el.total.textContent = radares.length;
+    return { coords: c, cum, distanciaM: alt.distanciaM, duracaoS: alt.duracaoS, bb, radares: [], custo: 0, recomendada: false };
   }
 
-  // ---------- dados ----------
-  async function baixarRadares(centro) {
-    const dLat = CONFIG.raioBuscaM / 111320;
-    const dLon = CONFIG.raioBuscaM / (111320 * Math.cos(rad(centro.lat)));
-    const bbox = [centro.lat - dLat, centro.lon - dLon, centro.lat + dLat, centro.lon + dLon]
-      .map(n => n.toFixed(5)).join(',');
+  // Projeta p na rota: distância até ela, posição ao longo (s, em m), rumo do trecho
+  function encontrarNaRota(rota, p) {
+    let melhor = { dist: Infinity, s: 0, rumo: 0 };
+    const c = rota.coords;
+    for (let i = 0; i < c.length - 1; i++) {
+      const pr = projetar(p, c[i], c[i + 1]);
+      if (pr.dist < melhor.dist) {
+        melhor = {
+          dist: pr.dist,
+          s: rota.cum[i] + pr.t * (rota.cum[i + 1] - rota.cum[i]),
+          rumo: rumoEntre(c[i], c[i + 1])
+        };
+      }
+    }
+    return melhor;
+  }
 
-    const consulta = `[out:json][timeout:25];
+  // Ponto e rumo a s metros do início da rota (busca binária no acumulado)
+  function pontoEm(rota, s) {
+    const cum = rota.cum;
+    let lo = 0, hi = cum.length - 1;
+    while (lo < hi - 1) {
+      const mid = (lo + hi) >> 1;
+      if (cum[mid] <= s) lo = mid; else hi = mid;
+    }
+    const seg = cum[hi] - cum[lo] || 1;
+    const t = Math.max(0, Math.min(1, (s - cum[lo]) / seg));
+    const a = rota.coords[lo], b = rota.coords[hi];
+    return { lat: a[0] + t * (b[0] - a[0]), lon: a[1] + t * (b[1] - a[1]), rumo: rumoEntre(a, b) };
+  }
+
+  function radaresNaRota(rota) {
+    const out = [];
+    const b = rota.bb;
+    for (const rd of S.radares.values()) {
+      if (rd.lat < b.s || rd.lat > b.n || rd.lon < b.w || rd.lon > b.e) continue;
+      const f = encontrarNaRota(rota, rd);
+      if (f.dist > CONFIG.distRadarRotaM) continue;
+      if (!vindoDeFrente(f.rumo, rd)) continue;
+      out.push({ ...rd, s: f.s });
+    }
+    return out.sort((x, y) => x.s - y.s);
+  }
+
+  // ---------- dados: Overpass ----------
+  function blocosDe(coords) {
+    const blocos = [];
+    let b = null;
+    for (const [lat, lon] of coords) {
+      if (!b) { b = { s: lat, n: lat, w: lon, e: lon }; blocos.push(b); continue; }
+      const s = Math.min(b.s, lat), n = Math.max(b.n, lat), w = Math.min(b.w, lon), e = Math.max(b.e, lon);
+      if (n - s > CONFIG.pedacoGraus || e - w > CONFIG.pedacoGraus) {
+        b = { s: lat, n: lat, w: lon, e: lon };
+        blocos.push(b);
+      } else {
+        Object.assign(b, { s, n, w, e });
+      }
+    }
+    return blocos.map(x => ({ s: x.s - 0.003, w: x.w - 0.003, n: x.n + 0.003, e: x.e + 0.003 }));
+  }
+
+  function blocoAoRedor(p, g = 0.07) {
+    return { s: p.lat - g, n: p.lat + g, w: p.lon - g, e: p.lon + g };
+  }
+
+  async function consultarBloco(b) {
+    const bb = [b.s, b.w, b.n, b.e].map(v => v.toFixed(5)).join(',');
+    const consulta = `[out:json][timeout:60];
       (
-        node["highway"="speed_camera"](${bbox});
-        node["enforcement"="maxspeed"](${bbox});
+        node["highway"="speed_camera"](${bb});
+        node["enforcement"="maxspeed"](${bb});
+        way["highway"~"^(motorway|trunk|primary|secondary|tertiary)$"](${bb});
+        way["highway"]["maxspeed"](${bb});
       );
-      out body;`;
-
-    const resp = await fetch(CONFIG.overpass, {
+      out body geom;`;
+    const r = await fetch(CONFIG.overpass, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: 'data=' + encodeURIComponent(consulta)
     });
-    if (!resp.ok) throw new Error('Overpass HTTP ' + resp.status);
-    const json = await resp.json();
+    if (!r.ok) throw new Error('Overpass HTTP ' + r.status);
+    const j = await r.json();
 
-    return json.elements.map(e => ({
-      id: e.id,
-      lat: e.lat,
-      lon: e.lon,
-      limite: e.tags?.maxspeed ?? null,
-      sentido: Number.isFinite(parseFloat(e.tags?.direction)) ? parseFloat(e.tags.direction) : null
-    }));
-  }
-
-  function lerCache() {
-    try {
-      const c = JSON.parse(localStorage.getItem(CONFIG.cacheChave));
-      if (!c) return null;
-      const idadeDias = (Date.now() - c.t) / 86400000;
-      return idadeDias <= CONFIG.cacheValidadeDias ? c : null;
-    } catch { return null; }
-  }
-
-  function gravarCache(centro, lista) {
-    try {
-      localStorage.setItem(CONFIG.cacheChave,
-        JSON.stringify({ centro, radares: lista, t: Date.now() }));
-    } catch { /* armazenamento cheio ou bloqueado: segue sem cache */ }
-  }
-
-  async function carregarRadares(atual) {
-    if (buscando) return;
-    buscando = true;
-    try {
-      const cache = lerCache();
-      if (cache && distanciaM(cache.centro, atual) < CONFIG.rebuscaDistM) {
-        radares = cache.radares;
-        centroBusca = cache.centro;
-        desenharRadares();
-        el.status.textContent = `Radares carregados do cache (${radares.length}).`;
-        return;
+    for (const e of j.elements) {
+      if (e.type === 'node') {
+        if (!S.radares.has(e.id)) {
+          S.radares.set(e.id, {
+            id: e.id, lat: e.lat, lon: e.lon,
+            limite: numLimite(e.tags?.maxspeed),
+            sentido: numDir(e.tags?.direction)
+          });
+        }
+      } else if (e.type === 'way' && e.geometry && !S.viaIds.has(e.id)) {
+        S.viaIds.add(e.id);
+        const pts = e.geometry.map(p => [p.lat, p.lon]);
+        const bb = { s: Infinity, n: -Infinity, w: Infinity, e: -Infinity };
+        for (const [la, lo] of pts) {
+          bb.s = Math.min(bb.s, la); bb.n = Math.max(bb.n, la);
+          bb.w = Math.min(bb.w, lo); bb.e = Math.max(bb.e, lo);
+        }
+        S.vias.push({ id: e.id, hw: e.tags?.highway, limite: numLimite(e.tags?.maxspeed), pts, bb });
       }
-      el.status.textContent = 'Buscando radares na região…';
-      radares = await baixarRadares(atual);
-      centroBusca = atual;
-      gravarCache(atual, radares);
-      desenharRadares();
-      el.status.textContent = radares.length
-        ? `${radares.length} radar(es) na região.`
-        : 'Nenhum radar mapeado nesta área (o OSM pode estar incompleto).';
-    } catch (err) {
-      el.status.textContent = 'Não foi possível baixar radares. Verifique a conexão.';
-      console.error(err);
-    } finally {
-      buscando = false;
     }
   }
 
-  // ---------- avisos ----------
-  function anunciar(nivel, r, d) {
-    const limiteTxt = r.limite && /^\d+$/.test(r.limite) ? `. Limite de ${r.limite} quilômetros por hora` : '';
-    const texto = nivel.fala + limiteTxt;
-
-    el.alerta.textContent = `Radar a ${Math.round(d)} m` + (r.limite && /^\d+$/.test(r.limite) ? ` · ${r.limite} km/h` : '');
-    el.alerta.classList.remove('visivel');
-    void el.alerta.offsetWidth; // reinicia a animação
-    el.alerta.classList.add('visivel');
-
-    if (navigator.vibrate) navigator.vibrate([250, 120, 250]);
-    falar(texto);
+  async function carregarBlocos(blocos) {
+    let feitos = 0;
+    for (const b of blocos) {
+      const chave = [b.s, b.w, b.n, b.e].map(v => v.toFixed(3)).join('|');
+      if (S.blocos.has(chave)) continue;
+      feitos++;
+      setStatus(`Consultando radares e limites da região (${feitos}/${blocos.length})…`);
+      await consultarBloco(b);
+      S.blocos.add(chave);
+      await sleep(CONFIG.pausaConsultaMs);
+    }
   }
 
+  // Limite de velocidade da via onde o ponto está
+  function limiteEm(p) {
+    let melhor = null, dMin = CONFIG.distViaM;
+    for (const v of S.vias) {
+      if (p.lat < v.bb.s - 0.0005 || p.lat > v.bb.n + 0.0005 || p.lon < v.bb.w - 0.0005 || p.lon > v.bb.e + 0.0005) continue;
+      for (let i = 0; i < v.pts.length - 1; i++) {
+        const d = projetar(p, v.pts[i], v.pts[i + 1]).dist;
+        if (d < dMin) { dMin = d; melhor = v; }
+      }
+    }
+    if (!melhor) return null;
+    if (melhor.limite != null) return { valor: melhor.limite, fonte: 'placa mapeada' };
+    return { valor: CONFIG.limitesPadrao[melhor.hw] ?? CONFIG.limitePadraoGeral, fonte: 'estimado pela via' };
+  }
+
+  // ---------- traçar e escolher trajeto ----------
+  async function tracar() {
+    const oTxt = el.origem.value.trim(), dTxt = el.destino.value.trim();
+    if (!oTxt || !dTxt) { setStatus('Informe origem e destino.'); return; }
+    el.tracar.disabled = true;
+    try {
+      setStatus('Localizando endereços…');
+      const [o, d] = await Promise.all([geocodificar(oTxt), geocodificar(dTxt)]);
+
+      setStatus('Calculando alternativas de rota…');
+      const alts = await buscarRotas(o, d);
+
+      const blocos = alts.flatMap(a => blocosDe(a.coords));
+      await carregarBlocos(blocos);
+
+      const rotas = alts.map(a => {
+        const r = montarRota(a);
+        r.radares = radaresNaRota(r);
+        r.custo = r.duracaoS + r.radares.length * CONFIG.penalidadeRadarS;
+        return r;
+      });
+      rotas.sort((x, y) => x.custo - y.custo);
+      rotas[0].recomendada = true;
+
+      S.alternativas = rotas;
+      S.escolhida = 0;
+      renderAlternativas();
+      desenharTrajeto();
+      mudarBotoes();
+      setStatus(`${rotas.length} alternativa(s). Recomendada: ${fmtDist(rotas[0].distanciaM)}, ${fmtTempo(rotas[0].duracaoS)}, ${rotas[0].radares.length} radar(es).`);
+    } catch (err) {
+      setStatus(err.message || 'Falha ao traçar o trajeto.');
+    } finally {
+      el.tracar.disabled = false;
+    }
+  }
+
+  function escolher(i) {
+    S.escolhida = i;
+    renderAlternativas();
+    desenharTrajeto();
+  }
+
+  function rotaAtiva() { return S.alternativas[S.escolhida] || null; }
+
+  function renderAlternativas() {
+    el.alternativas.innerHTML = '';
+    S.alternativas.forEach((r, i) => {
+      const card = document.createElement('div');
+      card.className = 'alt' + (i === S.escolhida ? ' sel' : '');
+      const titulo = r.recomendada ? '★ Recomendada' : `Alternativa ${i + 1}`;
+      card.innerHTML = `<div><strong>${titulo}</strong><br>` +
+        `<small>${fmtDist(r.distanciaM)} · ${fmtTempo(r.duracaoS)} · ${r.radares.length} radar(es)</small></div>`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = i === S.escolhida ? 'Escolhida' : 'Usar';
+      btn.addEventListener('click', () => escolher(i));
+      card.appendChild(btn);
+      el.alternativas.appendChild(card);
+    });
+  }
+
+  function desenharTrajeto() {
+    camRotas.clearLayers();
+    camRadares.clearLayers();
+    camPontos.clearLayers();
+
+    S.alternativas.forEach((r, i) => {
+      const ativa = i === S.escolhida;
+      L.polyline(r.coords, {
+        color: ativa ? '#2563eb' : '#94a3b8', weight: ativa ? 6 : 4, opacity: .85
+      }).on('click', () => escolher(i)).addTo(camRotas);
+    });
+
+    const r = rotaAtiva();
+    if (!r) return;
+    const inicio = r.coords[0], fim = r.coords[r.coords.length - 1];
+    L.circleMarker(inicio, { radius: 9, color: '#fff', weight: 2, fillColor: '#16a34a', fillOpacity: 1 }).bindPopup('Início').addTo(camPontos);
+    L.circleMarker(fim, { radius: 9, color: '#fff', weight: 2, fillColor: '#dc2626', fillOpacity: 1 }).bindPopup('Destino').addTo(camPontos);
+
+    for (const rd of r.radares) {
+      L.circleMarker([rd.lat, rd.lon], {
+        radius: 7, color: '#7c2d12', weight: 2, fillColor: '#fb923c', fillOpacity: .95
+      }).bindPopup(`Radar${rd.limite ? ' · limite ' + rd.limite + ' km/h' : ''}`).addTo(camRadares);
+    }
+    map.fitBounds(L.latLngBounds(r.coords), { padding: [40, 40] });
+  }
+
+  // ---------- cor da velocidade ----------
+  function corPara(vel, limite) {
+    if (vel == null || !limite) return 'neutra';
+    if (vel > limite.valor) return 'vermelho';
+    if (vel > limite.valor * CONFIG.limiteAmareloProp) return 'amarelo';
+    return 'verde';
+  }
+
+  function atualizarVelocidade(vel, limite) {
+    el.vel.textContent = vel == null ? '--' : Math.round(vel);
+    el.caixaVel.className = corPara(vel, limite);
+    el.limite.textContent = limite ? `limite ${limite.valor} km/h · ${limite.fonte}` : 'limite: desconhecido';
+  }
+
+  // ---------- avisos ----------
   function falar(texto) {
     if (!('speechSynthesis' in window)) return;
     const u = new SpeechSynthesisUtterance(texto);
@@ -188,111 +417,180 @@
     speechSynthesis.speak(u);
   }
 
-  // Convenção: a direction do radar é para onde a câmera aponta; quem se aproxima
-  // dela de frente viaja no sentido oposto (direction + 180). Confirme com um radar conhecido.
-  function vindoDeFrente(rumo, r) {
-    if (!CONFIG.filtrarSentido || rumo == null || r.sentido == null) return true;
-    return difAngulo(rumo, (r.sentido + 180) % 360) <= CONFIG.toleranciaSentidoGraus;
+  function alertarRadar(rd, d) {
+    const limite = rd.limite ?? S.limiteAtual?.valor ?? null;
+    const textoVisual = `Radar em ${Math.round(Math.max(d, 0))} m` + (limite ? ` · limite ${limite} km/h` : '');
+    el.alerta.textContent = textoVisual;
+    el.alerta.classList.remove('visivel');
+    void el.alerta.offsetWidth;
+    el.alerta.classList.add('visivel');
+    if (navigator.vibrate) navigator.vibrate([250, 120, 250]);
+    falar('Atenção, radar em quinhentos metros.' +
+      (limite ? ` Limite de ${limite} quilômetros por hora.` : ''));
   }
 
-  function avaliar(atual, rumo) {
-    let maisProximo = null;
-
-    for (const r of radares) {
-      const d = distanciaM(atual, r);
-
-      if (d > CONFIG.distanciaLimpaM) avisado.delete(r.id);
-      if (!vindoDeFrente(rumo, r)) continue;
-
-      if (maisProximo === null || d < maisProximo.d) maisProximo = { r, d };
-
-      // níveis em ordem crescente: 0 = o mais perto
-      const niveis = [...CONFIG.avisos].sort((a, b) => a.dist - b.dist);
-      const idx = niveis.findIndex(n => d <= n.dist);
-      if (idx === -1) continue;
-
-      const ja = avisado.get(r.id);
-      if (ja === undefined || idx < ja) {
-        avisado.set(r.id, idx);
-        anunciar(niveis[idx], r, d);
-      }
-    }
-
-    el.prox.textContent = maisProximo
-      ? (maisProximo.d >= 1000 ? (maisProximo.d / 1000).toFixed(1) + ' km' : Math.round(maisProximo.d) + ' m')
-      : '--';
-  }
-
-  // ---------- GPS ----------
-  function aoReceberPosicao(pos) {
-    const { latitude: lat, longitude: lon, speed, heading } = pos.coords;
-    const atual = { lat, lon };
-
-    el.vel.textContent = speed != null && speed >= 0 ? Math.round(speed * 3.6) : '--';
-
-    // rumo: usa o do GPS; se ausente, deduz do último deslocamento
-    let rumo = Number.isFinite(heading) ? heading : null;
-    if (rumo === null && posAnterior && distanciaM(posAnterior, atual) > 15) {
-      rumo = rumoEntre(posAnterior, atual);
-    }
-    if (!posAnterior || distanciaM(posAnterior, atual) > 15) posAnterior = atual;
-
-    marcadorUsuario.setLatLng([lat, lon]).addTo(map);
-    map.setView([lat, lon], Math.max(map.getZoom(), 15), { animate: true });
-
-    if (!centroBusca || distanciaM(centroBusca, atual) > CONFIG.rebuscaDistM) {
-      carregarRadares(atual);
-    }
-    avaliar(atual, rumo);
-  }
-
-  function aoErrarPosicao(err) {
-    el.status.textContent = 'Erro de GPS: ' + err.message;
-  }
-
-  async function manterTelaAcesa() {
-    try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* opcional */ }
-  }
-
-  function iniciar() {
-    if (!navigator.geolocation) {
-      el.status.textContent = 'Este navegador não oferece geolocalização.';
+  function atualizarRota(p) {
+    const r = rotaAtiva();
+    const f = encontrarNaRota(r, p);
+    if (f.dist > CONFIG.foraRotaM) {
+      setStatus('Você saiu da rota. Recalcule o trajeto.');
+      el.prox.textContent = '--';
+      el.faltam.textContent = '';
       return;
     }
-    // falar() precisa de um gesto do usuário para liberar o áudio
+    const s = f.s;
+    el.faltam.textContent = `faltam ${fmtDist(r.distanciaM - s)}`;
+
+    const prox = r.radares.find(rd => rd.s >= s - 50);
+    el.prox.textContent = prox ? fmtDist(Math.max(0, prox.s - s)) : '--';
+
+    for (const rd of r.radares) {
+      const d = rd.s - s;
+      if (d < -50 || d > CONFIG.alertaM || S.avisados.has(rd.id)) continue;
+      S.avisados.add(rd.id);
+      alertarRadar(rd, d);
+    }
+  }
+
+  // Modo livre: sem trajeto, avisa radares em linha reta dentro de 500 m
+  function atualizarLivre(p, rumo) {
+    if (!S.blocoLivreFeito) {
+      S.blocoLivreFeito = true;
+      carregarBlocos([blocoAoRedor(p)]).catch(() => { S.blocoLivreFeito = false; });
+    }
+    for (const rd of S.radares.values()) {
+      const d = distanciaM(p, rd);
+      if (d > CONFIG.alertaM) { S.avisados.delete(rd.id); continue; }
+      if (S.avisados.has(rd.id) || !vindoDeFrente(rumo, rd)) continue;
+      S.avisados.add(rd.id);
+      alertarRadar(rd, d);
+    }
+  }
+
+  // ---------- processamento de cada posição (GPS ou simulação) ----------
+  function processar(p, vel, rumo) {
+    const limite = limiteEm(p);
+    S.limiteAtual = limite;
+    marcUsuario.setLatLng([p.lat, p.lon]).addTo(map);
+    atualizarVelocidade(vel, limite);
+
+    if (!S.viagem) return;
+    if (rotaAtiva()) atualizarRota(p);
+    else atualizarLivre(p, rumo);
+
+    if (S.seguir) map.setView([p.lat, p.lon], Math.max(map.getZoom(), 15), { animate: true });
+  }
+
+  // Velocidade e rumo a partir do fix anterior (usados quando o GPS não informa)
+  function estimarMovimento(p, t) {
+    const ant = S.ultimoFix;
+    S.ultimoFix = { p, t };
+    if (!ant || t <= ant.t) return { vel: null, rumo: null };
+    const dist = distanciaM(ant.p, p);
+    return {
+      vel: dist / ((t - ant.t) / 1000),
+      rumo: dist > 5 ? rumoEntre(ant.p, p) : null
+    };
+  }
+
+  function aoPosicaoGPS(pos) {
+    const { latitude: lat, longitude: lon, speed, heading } = pos.coords;
+    const p = { lat, lon };
+    const est = estimarMovimento(p, Date.now());
+    const vel = speed != null && speed >= 0 ? speed : est.vel;
+    const rumo = Number.isFinite(heading) ? heading : est.rumo;
+    processar(p, vel, rumo);
+  }
+
+  function aoErroGPS(err) { setStatus('Erro de GPS: ' + err.message); }
+
+  async function manterTelaAcesa() {
+    try { S.wake = await navigator.wakeLock?.request('screen'); } catch { /* opcional */ }
+  }
+
+  function mudarBotoes() {
+    const ativo = S.viagem;
+    el.iniciar.textContent = ativo && S.modo === 'gps' ? 'Parar viagem' : 'Iniciar viagem';
+    el.iniciar.classList.toggle('parar', ativo && S.modo === 'gps');
+    el.simular.textContent = ativo && S.modo === 'sim' ? 'Parar simulação' : 'Simular';
+    el.simular.classList.toggle('parar', ativo && S.modo === 'sim');
+    el.simular.disabled = !rotaAtiva() || (ativo && S.modo !== 'sim');
+    el.iniciar.disabled = ativo && S.modo === 'sim';
+  }
+
+  function iniciarGPS() {
+    if (!navigator.geolocation) { setStatus('Este navegador não oferece geolocalização.'); return; }
+    iniciarEstado('gps');
     falar('Monitoramento de radares iniciado');
-    watchId = navigator.geolocation.watchPosition(aoReceberPosicao, aoErrarPosicao, {
+    S.watch = navigator.geolocation.watchPosition(aoPosicaoGPS, aoErroGPS, {
       enableHighAccuracy: true, maximumAge: 2000, timeout: 15000
     });
     manterTelaAcesa();
-    el.botao.textContent = 'Parar viagem';
-    el.botao.classList.add('parar');
   }
 
-  function parar() {
-    if (watchId !== null) navigator.geolocation.clearWatch(watchId);
-    watchId = null;
-    wakeLock?.release?.();
-    wakeLock = null;
-    speechSynthesis?.cancel();
+  function iniciarSimulacao() {
+    const r = rotaAtiva();
+    if (!r) return;
+    iniciarEstado('sim');
+    falar('Simulação iniciada');
+    let s = 0;
+    S.simTimer = setInterval(() => {
+      s += CONFIG.simPassoM;
+      if (s >= r.distanciaM) { pararViagem(); setStatus('Simulação concluída.'); return; }
+      const pt = pontoEm(r, s);
+      processar({ lat: pt.lat, lon: pt.lon }, CONFIG.simPassoM / (CONFIG.simTiqueMs / 1000), pt.rumo);
+    }, CONFIG.simTiqueMs);
+  }
+
+  function iniciarEstado(modo) {
+    S.viagem = true;
+    S.modo = modo;
+    S.avisados.clear();
+    S.ultimoFix = null;
+    S.seguir = true;
+    el.corpo.hidden = true;
+    el.alternar.textContent = 'Trajeto ▸';
+    mudarBotoes();
+  }
+
+  function pararViagem() {
+    if (S.watch !== null) navigator.geolocation.clearWatch(S.watch);
+    S.watch = null;
+    if (S.simTimer) clearInterval(S.simTimer);
+    S.simTimer = null;
+    S.wake?.release?.();
+    S.wake = null;
+    if ('speechSynthesis' in window) speechSynthesis.cancel();
+    S.viagem = false;
+    S.modo = null;
     el.alerta.classList.remove('visivel');
     el.vel.textContent = '--';
     el.prox.textContent = '--';
-    el.status.textContent = 'Monitoramento parado.';
-    el.botao.textContent = 'Iniciar viagem';
-    el.botao.classList.remove('parar');
+    el.faltam.textContent = '';
+    el.caixaVel.className = 'neutra';
+    el.limite.textContent = 'limite: --';
+    setStatus('Viagem parada.');
+    mudarBotoes();
   }
 
   // ---------- inicialização ----------
   document.addEventListener('DOMContentLoaded', () => {
     iniciarMapa();
-    const cache = lerCache();
-    if (cache) {
-      radares = cache.radares;
-      centroBusca = cache.centro;
-      desenharRadares();
-      map.setView([cache.centro.lat, cache.centro.lon], 14);
-    }
-    el.botao.addEventListener('click', () => (watchId === null ? iniciar() : parar()));
+    el.tracar.addEventListener('click', tracar);
+    el.origem.addEventListener('keydown', e => { if (e.key === 'Enter') el.destino.focus(); });
+    el.destino.addEventListener('keydown', e => { if (e.key === 'Enter') tracar(); });
+    el.alternar.addEventListener('click', () => {
+      el.corpo.hidden = !el.corpo.hidden;
+      el.alternar.textContent = el.corpo.hidden ? 'Trajeto ▸' : 'Trajeto ▾';
+    });
+    el.iniciar.addEventListener('click', () => {
+      if (S.viagem && S.modo === 'gps') pararViagem();
+      else if (!S.viagem) iniciarGPS();
+    });
+    el.simular.addEventListener('click', () => {
+      if (S.viagem && S.modo === 'sim') pararViagem();
+      else if (!S.viagem) iniciarSimulacao();
+    });
+    mudarBotoes();
   });
 })();
