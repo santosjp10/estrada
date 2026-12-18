@@ -821,5 +821,12 @@
       else if (!S.viagem) iniciarSimulacao();
     });
     mudarBotoes();
+
+    // O navegador solta o bloqueio de tela quando o app vai para segundo plano; pede de novo ao voltar
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && S.viagem && S.modo === 'gps' && !S.wake) {
+        manterTelaAcesa();
+      }
+    });
   });
 })();
